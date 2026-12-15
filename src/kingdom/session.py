@@ -1,24 +1,4 @@
-"""Agent session state management.
-
-Per-agent runtime state stored in ``sessions/<agent>.json`` under each branch.
-Read-modify-write helpers use ``fcntl.flock`` advisory locking so that
-concurrent callers (harness process, CLI commands) do not lose updates.
-
-Session JSON format::
-
-    {
-        "status": "idle",
-        "resume_id": "abc123",
-        "pid": null,
-        "ticket": null,
-        "thread": null,
-        "started_at": null,
-        "last_activity": null
-    }
-
-Agent status values: idle, working, blocked, done, failed, stopped,
-stopping, awaiting_council, needs_king_review.
-"""
+"""Advisory-locked Council sessions and per-Hand thread pointers."""
 
 from __future__ import annotations
 
@@ -26,20 +6,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from kingdom.state import branch_root, locked_json_update, read_json, sessions_root
-
-AGENT_STATUSES = frozenset(
-    {
-        "idle",
-        "working",
-        "blocked",
-        "done",
-        "failed",
-        "stopped",
-        "stopping",
-        "awaiting_council",
-        "needs_king_review",
-    }
+from kingdom.state import (
+    branch_root,
+    locked_json_update,
+    read_json,
+    resolve_execution_context,
+    runtime_root,
+    sessions_root,
 )
 
 
@@ -56,19 +29,13 @@ class AgentState:
     agent_backend: str | None = None
     started_at: str | None = None
     last_activity: str | None = None
-    start_sha: str | None = None
-    failure_kind: str | None = None
-    review_bounce_count: int = 0
-    hand_mode: bool = False
-
-
-# ---------------------------------------------------------------------------
-# Path helpers
-# ---------------------------------------------------------------------------
 
 
 def session_path(base: Path, branch: str, agent_name: str) -> Path:
-    return sessions_root(base, branch) / f"{agent_name}.json"
+    root = sessions_root(base, branch)
+    if not branch:
+        root = root / council_context_name()
+    return root / f"{agent_name}.json"
 
 
 # ---------------------------------------------------------------------------
@@ -88,10 +55,6 @@ def agent_state_from_dict(data: dict[str, Any], name: str) -> AgentState:
         agent_backend=data.get("agent_backend"),
         started_at=data.get("started_at"),
         last_activity=data.get("last_activity"),
-        start_sha=data.get("start_sha"),
-        failure_kind=data.get("failure_kind"),
-        review_bounce_count=data.get("review_bounce_count", 0),
-        hand_mode=data.get("hand_mode", False),
     )
 
 
@@ -115,7 +78,7 @@ def get_agent_state(base: Path, branch: str, agent_name: str) -> AgentState:
 def update_agent_state(base: Path, branch: str, agent_name: str, **fields: Any) -> AgentState:
     """Read-modify-write agent state under exclusive file lock.
 
-    Concurrent callers (harness, CLI) won't interleave and lose updates.
+    Concurrent callers won't interleave and lose updates.
     """
     dummy = AgentState(name=agent_name)
     for key in fields:
@@ -129,103 +92,28 @@ def update_agent_state(base: Path, branch: str, agent_name: str, **fields: Any) 
         for key, value in fields.items():
             setattr(state, key, value)
         state.name = agent_name
-        return agent_state_to_dict(state)
+        return {**data, **agent_state_to_dict(state), **fields}
 
     data = locked_json_update(json_path, apply_fields)
     return agent_state_from_dict(data, agent_name)
 
 
-def list_active_agents(base: Path, branch: str) -> list[AgentState]:
-    """Return all agents with status != idle.
-
-    Scans sessions/<agent>.json files in the branch sessions directory.
-    """
-    sdir = sessions_root(base, branch)
-    if not sdir.exists():
-        return []
-
-    active: list[AgentState] = []
-    for path in sorted(sdir.glob("*.json")):
-        agent_name = path.stem
-        try:
-            state = get_agent_state(base, branch, agent_name)
-        except (FileNotFoundError, KeyError):
-            continue
-        if state.status != "idle":
-            active.append(state)
-
-    return active
+def council_context_name() -> str:
+    context = resolve_execution_context()
+    return context.context_id if context else "default"
 
 
-def find_peasant_branch(base: Path, session_name: str) -> str | None:
-    """Find which branch owns a peasant session by scanning all branches.
+def thread_pointer(base: Path, branch: str) -> Path:
+    """Keep each Hand's Council conversation independent."""
 
-    Returns the normalized branch name, or None if not found.
-    """
-    from kingdom.state import branches_root
-
-    branches_dir = branches_root(base)
-    if not branches_dir.exists():
-        return None
-
-    for branch_dir in sorted(branches_dir.iterdir()):
-        if not branch_dir.is_dir():
-            continue
-        session_file = branch_dir / "sessions" / f"{session_name}.json"
-        if session_file.exists():
-            try:
-                data = read_json(session_file)
-                # Only match if the session has actually been used (not idle default)
-                if data.get("status", "idle") != "idle":
-                    return branch_dir.name
-            except (FileNotFoundError, KeyError):
-                continue
-
-    return None
-
-
-# Statuses that represent a truly active peasant (work in progress or awaiting action).
-# Done/failed/stopped sessions are historical — they shouldn't block operations.
-ACTIVE_PEASANT_STATUSES = frozenset({"working", "awaiting_council", "needs_king_review"})
-
-
-def find_active_peasant_branch(base: Path, session_name: str) -> str | None:
-    """Find which branch has an *active* peasant session.
-
-    Like ``find_peasant_branch`` but only matches sessions in active statuses
-    (working, awaiting_council, needs_king_review). Terminal statuses like
-    done, failed, stopped are ignored — they represent historical runs and
-    should not block operations like ticket moves.
-    """
-    from kingdom.state import branches_root
-
-    branches_dir = branches_root(base)
-    if not branches_dir.exists():
-        return None
-
-    for branch_dir in sorted(branches_dir.iterdir()):
-        if not branch_dir.is_dir():
-            continue
-        session_file = branch_dir / "sessions" / f"{session_name}.json"
-        if session_file.exists():
-            try:
-                data = read_json(session_file)
-                if data.get("status") in ACTIVE_PEASANT_STATUSES:
-                    return branch_dir.name
-            except (FileNotFoundError, KeyError):
-                continue
-
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Current thread pointer (in state.json)
-# ---------------------------------------------------------------------------
+    if branch:
+        return branch_root(base, branch) / "state.json"
+    return runtime_root(base) / f"council-{council_context_name()}.json"
 
 
 def get_current_thread(base: Path, branch: str) -> str | None:
-    """Read current_thread from branch state.json."""
-    state_path = branch_root(base, branch) / "state.json"
+    """Look up the current Council conversation."""
+    state_path = thread_pointer(base, branch)
     try:
         data = read_json(state_path)
     except FileNotFoundError:
@@ -234,12 +122,8 @@ def get_current_thread(base: Path, branch: str) -> str | None:
 
 
 def set_current_thread(base: Path, branch: str, thread_id: str | None) -> None:
-    """Set current_thread in branch state.json, preserving other fields.
-
-    Uses file locking to avoid losing concurrent updates to other fields
-    in the same state.json (e.g. ``branch`` or worktree records).
-    """
-    state_path = branch_root(base, branch) / "state.json"
+    """Remember the current thread for this Hand."""
+    state_path = thread_pointer(base, branch)
 
     def apply_thread(data: dict[str, Any]) -> dict[str, Any]:
         if thread_id is None:

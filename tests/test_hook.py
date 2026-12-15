@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from legacy import ensure_branch_layout, set_current_run
 from typer.testing import CliRunner
 
 from kingdom.cli import app
@@ -28,12 +29,10 @@ from kingdom.lifecycle import EventKind, Host, HostEvent
 from kingdom.state import (
     backlog_root,
     compact_context_id,
-    ensure_branch_layout,
     list_execution_contexts,
     read_execution_ticket_context,
     record_execution_ticket_context,
     resolve_execution_context,
-    set_current_run,
 )
 from kingdom.ticket import Ticket, read_ticket, write_ticket
 
@@ -122,10 +121,10 @@ class TestSubagentLifecycle:
         assert child is not None
         ticket = read_ticket(child_path)
         assert ticket.status == "in_progress"
-        assert ticket.assignee == child.context_id
+        assert ticket.assignee is None
         assert read_execution_ticket_context(tmp_path, child)["ticket_id"] == "bbbb"
 
-    def test_reused_child_identity_unassigns_its_previous_explicit_ticket(self, tmp_path: Path) -> None:
+    def test_reused_child_identity_changes_focus_without_assignment(self, tmp_path: Path) -> None:
         parent, _ = self.setup_parent(tmp_path)
         branch = ensure_branch_layout(tmp_path, "feature/native-agents")
         first_path = branch / "tickets" / "bbbb.md"
@@ -168,7 +167,7 @@ class TestSubagentLifecycle:
         )
         assert child is not None
         assert read_ticket(first_path).assignee is None
-        assert read_ticket(second_path).assignee == child.context_id
+        assert read_ticket(second_path).assignee is None
         assert read_execution_ticket_context(tmp_path, child)["ticket_id"] == "cccc"
 
     def test_subagent_stop_appends_handoff_and_marks_child_complete(self, tmp_path: Path) -> None:
@@ -999,8 +998,6 @@ class TestStopHandler:
         kingdom_base.mkdir()
         worktree.mkdir()
 
-        self.setup_session(worktree)
-        self.do_work(worktree)
         self.create_ticket(kingdom_base, "branch-a", "7e15")
         set_current_run(kingdom_base, "branch-a")
         env = {
@@ -1008,6 +1005,8 @@ class TestStopHandler:
             "KD_BASE": str(kingdom_base),
         }
         with patch.dict(os.environ, env):
+            self.setup_session(worktree)
+            self.do_work(worktree)
             self.bind_ticket(kingdom_base, "7e15", feature="branch-a", cwd=worktree)
 
         with patch.dict(os.environ, env):
@@ -1066,7 +1065,7 @@ class TestStopHandler:
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
         assert output == ""
 
-    def test_ignores_peasant_execution_ticket_context(self, tmp_path: Path) -> None:
+    def test_legacy_assignee_does_not_hide_execution_ticket_context(self, tmp_path: Path) -> None:
         self.setup_session(tmp_path)
         self.do_work(tmp_path)
         self.create_ticket(tmp_path, "branch-a", "7e15", assignee="peasant-7e15")
@@ -1074,9 +1073,9 @@ class TestStopHandler:
         self.bind_ticket(tmp_path, "7e15", feature="branch-a")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
-        assert output == ""
+        assert "ticket 7e15" in output
 
-    def test_ignores_execution_ticket_context_from_other_feature(self, tmp_path: Path) -> None:
+    def test_keeps_execution_ticket_context_from_other_feature(self, tmp_path: Path) -> None:
         self.setup_session(tmp_path)
         self.do_work(tmp_path)
         self.create_ticket(tmp_path, "branch-a", "7e15")
@@ -1085,7 +1084,7 @@ class TestStopHandler:
         self.bind_ticket(tmp_path, "7e15", feature="branch-a")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
-        assert output == ""
+        assert "ticket 7e15" in output
 
     def test_execution_ticket_context_is_isolated(self, tmp_path: Path) -> None:
         self.setup_session(tmp_path, session_id="sess-a")
@@ -1376,7 +1375,7 @@ class TestHookRunCLI:
         )
 
         assert result.exit_code == 0
-        assert "kd start" in json.loads(result.output)["hookSpecificOutput"]["additionalContext"]
+        assert "kd tk start" in json.loads(result.output)["hookSpecificOutput"]["additionalContext"]
 
 
 # ---------------------------------------------------------------------------

@@ -13,8 +13,19 @@ BRANCH = "feature/collisions"
 
 
 @pytest.mark.parametrize("location", ["branches/other", "backlog", "archive/old"])
-@pytest.mark.parametrize("ticket_id", ["2a", "2a92", "2a92", "2A92"])
-@pytest.mark.parametrize("command", [["find"], ["close"], ["defer", "--reason", "Move work"]])
+@pytest.mark.parametrize("ticket_id", ["2a", "2a92", "2A92"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["find"],
+        ["close"],
+        ["reopen"],
+        ["defer", "--reason", "Move work"],
+        ["link", "other"],
+        ["parent", "other"],
+        ["deps", "add", "other"],
+    ],
+)
 def test_collision_lists_candidates_without_mutating(
     cli_project: Path, location: str, ticket_id: str, command: list[str]
 ) -> None:
@@ -22,7 +33,9 @@ def test_collision_lists_candidates_without_mutating(
     second = cli_project / ".kd" / location / "tickets" / "2a92.md"
     write_ticket(Ticket(id="2a92", status="open", title="Intended work"), first)
     write_ticket(Ticket(id="2a92", status="closed", title="Unrelated work"), second)
-    before = {path: path.read_bytes() for path in (first, second)}
+    other = cli_project / ".kd/tickets/other.md"
+    write_ticket(Ticket(id="other", status="open", title="Related work"), other)
+    before = {path: path.read_bytes() for path in (first, second, other)}
 
     result = CliRunner().invoke(ticket_app, [*command, ticket_id])
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
@@ -49,7 +48,6 @@ def resolve_ticket_or_exit(
     ticket_id: str,
     *,
     not_found_label: str = "Ticket not found",
-    branch: str | None = None,
 ) -> TicketMatch:
     """Find a ticket by ID or exit with a clear error.
 
@@ -57,7 +55,7 @@ def resolve_ticket_or_exit(
     error messages and exit code 1.
     """
     try:
-        result = find_ticket(base, ticket_id, branch=branch)
+        result = find_ticket(base, ticket_id)
     except AmbiguousTicketMatch as e:
         print_error(f"{e}")
         raise typer.Exit(code=1) from None
@@ -67,25 +65,6 @@ def resolve_ticket_or_exit(
     return result
 
 
-def peasant_session_name(ticket_id: str) -> str:
-    """Return the canonical session name for a peasant working on *ticket_id*."""
-    return f"peasant-{ticket_id}"
-
-
-def peasant_thread_id(ticket_id: str) -> str:
-    """Return the canonical thread ID for a peasant work thread."""
-    return f"{ticket_id}-work"
-
-
-def is_process_alive(pid: int) -> bool:
-    """Check whether a process with the given PID is still running."""
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
-
-
 def require_project_root() -> Path:
     """Find the project root or exit with a clear error."""
     try:
@@ -93,17 +72,6 @@ def require_project_root() -> Path:
     except ValueError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from None
-
-
-def is_git_repo(base: Path) -> bool:
-    """Check if base is inside a git repository."""
-    result = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-        cwd=base,
-    )
-    return result.returncode == 0
 
 
 def skill_targets(home: Path) -> list[SkillTarget]:

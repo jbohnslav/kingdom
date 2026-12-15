@@ -13,7 +13,6 @@ import pytest
 from kingdom.session import (
     get_agent_state,
     get_current_thread,
-    list_active_agents,
     session_path,
     set_current_thread,
     update_agent_state,
@@ -100,101 +99,6 @@ class TestUpdateAgentState:
 
         with pytest.raises(ValueError, match="Unknown AgentState field"):
             update_agent_state(project, BRANCH, "claude", bogus="value")
-
-
-class TestListActiveAgents:
-    def test_empty_sessions_dir(self, project: Path) -> None:
-        assert list_active_agents(project, BRANCH) == []
-
-    def test_all_idle_returns_empty(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", status="idle")
-        update_agent_state(project, BRANCH, "codex", status="idle")
-        assert list_active_agents(project, BRANCH) == []
-
-    def test_returns_non_idle_agents(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", status="working")
-        update_agent_state(project, BRANCH, "codex", status="idle")
-        update_agent_state(project, BRANCH, "extra", status="blocked")
-
-        active = list_active_agents(project, BRANCH)
-        names = [a.name for a in active]
-        assert "claude" in names
-        assert "extra" in names
-        assert "codex" not in names
-
-    def test_includes_done_and_failed(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "p1", status="done")
-        update_agent_state(project, BRANCH, "p2", status="failed")
-        update_agent_state(project, BRANCH, "p3", status="stopped")
-
-        active = list_active_agents(project, BRANCH)
-        assert len(active) == 3
-
-    def test_nonexistent_sessions_dir(self, tmp_path: Path) -> None:
-        assert list_active_agents(tmp_path, "no-such-branch") == []
-
-
-class TestNewSessionFields:
-    """Tests for start_sha, review_bounce_count, and new statuses."""
-
-    def test_new_statuses_in_agent_statuses(self) -> None:
-        from kingdom.session import AGENT_STATUSES
-
-        assert "awaiting_council" in AGENT_STATUSES
-        assert "needs_king_review" in AGENT_STATUSES
-
-    def test_start_sha_defaults_to_none(self, project: Path) -> None:
-        state = get_agent_state(project, BRANCH, "claude")
-        assert state.start_sha is None
-
-    def test_review_bounce_count_defaults_to_zero(self, project: Path) -> None:
-        state = get_agent_state(project, BRANCH, "claude")
-        assert state.review_bounce_count == 0
-
-    def test_start_sha_persists(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", status="working", start_sha="abc123def")
-        state = get_agent_state(project, BRANCH, "claude")
-        assert state.start_sha == "abc123def"
-
-    def test_review_bounce_count_persists(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", status="working", review_bounce_count=2)
-        state = get_agent_state(project, BRANCH, "claude")
-        assert state.review_bounce_count == 2
-
-    def test_update_start_sha(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude")
-        updated = update_agent_state(project, BRANCH, "claude", start_sha="deadbeef")
-        assert updated.start_sha == "deadbeef"
-        reread = get_agent_state(project, BRANCH, "claude")
-        assert reread.start_sha == "deadbeef"
-
-    def test_update_review_bounce_count(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude")
-        updated = update_agent_state(project, BRANCH, "claude", review_bounce_count=3)
-        assert updated.review_bounce_count == 3
-        reread = get_agent_state(project, BRANCH, "claude")
-        assert reread.review_bounce_count == 3
-
-    def test_backward_compat_old_session_without_new_fields(self, project: Path) -> None:
-        """Old session files without start_sha/review_bounce_count load with safe defaults."""
-        p = session_path(project, BRANCH, "claude")
-        p.write_text(
-            json.dumps({"name": "claude", "status": "working", "pid": 1234}) + "\n",
-            encoding="utf-8",
-        )
-        state = get_agent_state(project, BRANCH, "claude")
-        assert state.start_sha is None
-        assert state.review_bounce_count == 0
-        assert state.status == "working"
-        assert state.pid == 1234
-
-    def test_new_statuses_work_with_list_active(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "p1", status="awaiting_council")
-        update_agent_state(project, BRANCH, "p2", status="needs_king_review")
-        active = list_active_agents(project, BRANCH)
-        statuses = {a.name: a.status for a in active}
-        assert statuses["p1"] == "awaiting_council"
-        assert statuses["p2"] == "needs_king_review"
 
 
 class TestCurrentThread:

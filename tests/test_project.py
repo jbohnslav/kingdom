@@ -1,0 +1,269 @@
+"""The restart test: each checkout sees the same work, even without sessions."""
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from typer.testing import CliRunner
+
+from kingdom.cli import app
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false", *args],
+        cwd=root,
+        check=True,
+    )
+
+
+def kd(*args: str, hand: str = "jim") -> str:
+    result = CliRunner().invoke(app, args, env={"KD_CONTEXT": hand})
+    assert result.exit_code == 0, (result.output, result.exception)
+    return result.stdout.strip()
+
+
+def create(*args: str) -> str:
+    return Path(kd("tk", "create", *args).splitlines()[-1]).stem
+
+
+def test_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    main = tmp_path / "main"
+    main.mkdir()
+    linked = tmp_path / "linked"
+    git(main, "init", "-b", "main")
+    git(main, "commit", "--allow-empty", "-m", "init")
+    git(main, "worktree", "add", "-b", "other", str(linked))
+    subdir = linked / "src"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir)
+    epic = create("Search", "--type", "epic")
+    assert not (linked / ".kd").exists()
+    assert (main / ".kd/tickets" / f"{epic}.md").exists()
+    git(main, "check-ignore", f".kd/tickets/{epic}.md")
+    (linked / ".kd/tickets").mkdir(parents=True)
+    copy = linked / ".kd/tickets" / f"{epic}.md"
+    copy.write_text("leave untouched")
+    git(linked, "add", "-f", str(copy))
+    git(linked, "commit", "-m", "Tracked legacy copy")
+    assert kd("tk", "find", epic) == str(main / f".kd/tickets/{epic}.md")
+    (subdir / "change.py").write_text("linked change")
+    git(linked, "add", "src/change.py")
+    with patch("kingdom.cli.council.council_ask") as ask:
+        kd("council", "review", "--base", "main", "--ticket", epic)
+        assert "src/change.py" in ask.call_args.kwargs["prompt"]
+        assert "Search" in ask.call_args.kwargs["prompt"]
+    from kingdom.cli.hook import runtime_dir
+
+    assert runtime_dir(str(subdir)) == main / ".kd/runtime"
+    assert not (linked / ".kd/runtime").exists()
+    kd("tk", "log", epic, "Linked review")
+    children = [create(title, "--parent", epic) for title in ("Index", "Export", "Test")]
+    standalone = [create("Login"), create("Billing")]
+    idea = create("Later", "--backlog")
+    hands = [*children, *standalone]
+    for i, tid in enumerate(hands):
+        monkeypatch.chdir(main if i % 2 else subdir)
+        kd("tk", "start", tid, hand=str(i))
+    monkeypatch.chdir(main)
+    before = json.loads(kd("status", "--json"))
+    assert len(before["contexts"]) == 5
+    assert {p["id"] for p in before["projects"]} == {epic, *standalone}
+    assert idea not in kd("tk", "ls")
+    assert idea in kd("tk", "ls", "--backlog")
+    for i, tid in enumerate(hands):
+        assert kd("tk", "current", "--id", hand=str(i)) == tid
+    assert copy.read_text() == "leave untouched"
+    assert "leave untouched" not in kd("tk", "show", epic)
+    git(linked, "commit", "-m", "Feature")
+    git(main, "worktree", "remove", str(linked))
+    assert "Linked review" in kd("tk", "show", epic)
+    shutil.rmtree(main / ".kd/runtime")
+    after = json.loads(kd("status", "--json"))
+    assert not after["contexts"]
+    assert after["projects"] == before["projects"]
+    assert all(name in kd("status") for name in ("Search", "Login", "Billing"))
+    kd("tk", "start", children[0], hand="fresh")
+    assert kd("tk", "current", "--id", hand="fresh") == children[0]
+
+
+@pytest.fixture
+def fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("KD_SKILL_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    git(tmp_path, "init", "-b", "main")
+    return tmp_path
+
+
+def test_in_place_lifecycle_and_shared_focus(fresh: Path) -> None:
+    first = create("Later", "--backlog")
+    assert (fresh / "home/.claude/skills/kingdom/SKILL.md").exists()
+    path = fresh / f".kd/tickets/{first}.md"
+    assert "status: backlog" in path.read_text()
+    path.write_text(path.read_text().replace("status:", 'branch: "work/main"\nstatus:') + "\n## Notes\n\nTest handoff")
+    second = create("Second")
+    assert "status: open" in kd("tk", "show", second)
+    assert CliRunner().invoke(app, ["tk", "pull", first, "missing"]).exit_code == 1
+    assert "status: backlog" in path.read_text()
+    kd("tk", "pull", first)
+    assert first in kd("tk", "ls")
+    kd("tk", "start", first, hand="a")
+    kd("tk", "start", first, hand="b")
+    assert len(json.loads(kd("status", "--json"))["contexts"]) == 2
+    activity = kd("status")
+    assert "kingdom:a" in activity and "kingdom:b" in activity
+    assert "Test handoff" in kd("tk", "show", hand="a")
+    kd("tk", "start", second, hand="a")
+    assert kd("tk", "current", "--id", hand="b") == first
+    kd("tk", "defer", first, "--reason", "Next week")
+    assert first not in kd("tk", "ls")
+    assert first in kd("tk", "ls", "--backlog")
+    kd("tk", "pull", first, "--start", hand="b")
+    kd("tk", "close", first, "--reason", "Verified")
+    assert kd("tk", "current", "--id", hand="a") == second
+    kd("tk", "reopen", first)
+    assert Path(kd("tk", "find", first)) == path
+    assert all(text in path.read_text() for text in ('branch: "work/main"', "Test handoff", "Next week", "Verified"))
+
+
+def test_legacy_inventory(fresh: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = fresh / ".kd"
+    expected = {}
+    for folder, tid in (
+        ("branches/long-running-work", "0de8"),
+        ("backlog", "0de8"),
+        ("archive/backlog", "0de8"),
+        ("branches/old", "a3f9"),
+        ("backlog", "a3f92bc"),
+    ):
+        path = root / folder / f"tickets/{tid}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        expected[path] = f"---\nid: {tid}\nstatus: open\n---\n# {folder}\n"
+        path.write_text(expected[path])
+    (root / ".gitignore").write_text("logs/\n")
+    assert "branches/old" in kd("tk", "find", "a3f9")
+    assert kd("tk", "find", "a3f92").endswith("a3f92bc.md")
+    for prefix in ("a3f", "0de8"):
+        result = CliRunner().invoke(app, ["tk", "start", prefix])
+        assert result.exit_code == 1
+        assert all(str(p) in result.output for p in expected if p.stem.startswith(prefix))
+    assert "a3f92bc" not in kd("tk", "ls")
+    items = json.loads(kd("tk", "ls", "--all", "--json"))
+    assert {i["location"] for i in items if i["id"] == "0de8"} == {
+        "branch:long-running-work",
+        "backlog",
+        "archive:backlog",
+    }
+    assert {p: p.read_text() for p in expected} == expected
+    with monkeypatch.context() as m:
+        m.setattr("kingdom.ticket.secrets.token_hex", lambda n: "00000012")
+        parent = create("Parent", "--type", "epic")
+    assert parent == "0000001"
+    child = create("Child", "--parent", "00000", "--dep", "00000")
+    details = json.loads(kd("tk", "show", child, "--json"))
+    assert details["parent"] == parent and details["deps"] == [{"id": parent, "status": "open"}]
+    assert (root / ".gitignore").read_text() == "logs/\n"
+    kd("tk", "pull", "a3f92")
+    assert "a3f92bc" in kd("tk", "ls")
+    assert (root / "backlog/tickets/a3f92bc.md").exists()
+
+
+def test_review_selects_only_requested_or_current_ticket(fresh: Path) -> None:
+    git(fresh, "commit", "--allow-empty", "-m", "initial")
+    git(fresh, "checkout", "--detach")
+    (fresh / "src").mkdir()
+    (fresh / "src/file").write_text("new")
+    git(fresh, "add", "src/file")
+    first = create("Alpha")
+    second = create("Beta")
+    kd("tk", "start", first, hand="a")
+    kd("tk", "start", second, hand="b")
+    for hand, flags, expected in (
+        ("a", [], "Alpha"),
+        ("b", [], "Beta"),
+        ("a", ["--ticket", second], "Beta"),
+        ("c", [], None),
+    ):
+        with patch("kingdom.cli.council.council_ask") as ask:
+            output = kd("council", "review", "--base", "main", *flags, hand=hand)
+            prompt = ask.call_args.kwargs["prompt"]
+            assert "src/file" in prompt
+            assert ("Alpha" in prompt) == (expected == "Alpha")
+            assert ("Beta" in prompt) == (expected == "Beta")
+            assert (expected or "without a ticket") in output
+    assert CliRunner().invoke(app, ["council", "review", "--ticket", "missing"]).exit_code == 1
+
+
+def test_concurrent_first_create(fresh: Path) -> None:
+    root = fresh / ".kd"
+    root.mkdir()
+    config = root / "config.json"
+    config.write_text('{"council": {"timeout": 400}}')
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-m", "kingdom", "tk", "create", title],
+            cwd=fresh,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for title in ("First", "Second")
+    ]
+    for worker in workers:
+        out, err = worker.communicate(timeout=20)
+        assert not worker.returncode, (out, err)
+    files = list((root / "tickets").glob("*.md"))
+    assert len(files) == 2
+    assert all(len(f.stem) == 7 and "status: open" in f.read_text() for f in files)
+    assert not (root / "current").exists()
+    assert config.read_text() == '{"council": {"timeout": 400}}'
+
+
+def test_exact_focus_never_falls_back_to_a_prefix(fresh: Path) -> None:
+    from kingdom.overview import project_overview
+    from kingdom.state import record_execution_ticket_context, resolve_execution_context
+    from kingdom.ticket import Ticket, write_ticket
+
+    root = fresh / ".kd"
+    for name, tid in (("one", "1234"), ("two", "1234"), ("three", "1234aaa")):
+        write_ticket(Ticket(id=tid, title=name, status="in_progress"), root / f"branches/{name}/tickets/{tid}.md")
+    context = resolve_execution_context(host="kingdom", session_id="jim", prefer_session_id=True)
+    assert context
+    record_execution_ticket_context(fresh, context, "1234", location="branch:one")
+    assert "# one" in kd("tk", "show")
+    assert project_overview(fresh)["contexts"][0]["ticket_title"] == "one"
+    (root / "branches/one/tickets/1234.md").unlink()
+    assert CliRunner().invoke(app, ["tk", "current"], env={"KD_CONTEXT": "jim"}).exit_code == 1
+    assert not project_overview(fresh)["contexts"]
+
+
+def test_independent_council_threads_and_sessions(fresh: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kingdom.session import get_agent_state, get_current_thread, set_current_thread, update_agent_state
+
+    create("Initialize")
+    for hand in ["first", "second"]:
+        monkeypatch.setenv("KD_CONTEXT", hand)
+        assert get_current_thread(fresh, "") is None
+        set_current_thread(fresh, "", hand)
+        update_agent_state(fresh, "", "claude", resume_id=hand)
+    monkeypatch.setenv("KD_CONTEXT", "first")
+    assert get_current_thread(fresh, "") == "first"
+    assert get_agent_state(fresh, "", "claude").resume_id == "first"
+
+
+def test_legacy_council_chat_uses_original_thread(fresh: Path) -> None:
+    from kingdom.thread import create_thread
+
+    create("Initialize")
+    create_thread(fresh, "previous", "council-1234", ["king", "claude"], "council")
+    with patch("kingdom.tui.app.ChatApp") as chat:
+        kd("council", "chat", "council-1234")
+        assert chat.call_args.kwargs["branch"] == "previous"
+        assert chat.call_args.kwargs["thread_id"] == "council-1234"
+        chat.return_value.run.assert_called_once()
+    assert "council-1234" in kd("council", "list", "--all")

@@ -10,10 +10,7 @@ exercise a stale installed `kd`.
 1. All tests pass: `uv run pytest --run-textual-integration`
 2. Lint clean: `uv run ruff check .`
 3. Documented CLI workflow passes: `bash scripts/smoke.sh`
-   This smoke creates an isolated repository and reaches a real
-   `kd status --check`; it does not replace the final
-   `uv run kd status --check` on the release branch after its tickets and epic
-   are closed. `kd done` is not a release step and has no replacement mutation.
+   The smoke test creates its first ticket in an isolated Git repository.
 4. Manually inspect the changed human CLI and council-chat TUI surfaces. At
    minimum review root/ticket help, status in human and JSON modes, closure and
    context cleanup help, and the TUI `/status` output.
@@ -27,11 +24,7 @@ exercise a stale installed `kd`.
    - label fixture/CLI evidence Contract and reserve Live for real host checks;
    - preserve the documented Cursor limits instead of assuming host parity.
 7. Bump the version in `pyproject.toml` and refresh `uv.lock` with `uv lock`.
-8. Close the final release ticket and epic, then run
-   `uv run kd status --check`. Any open ticket or invalid closure evidence means
-   the release is not ready. The check is read-only; ticket closure,
-   `status --prune-stale`, and peasant lifecycle commands own their respective
-   cleanup.
+8. Record verification in the release ticket.
 9. Commit: `git commit -m "Bump version to X.Y.Z"`
 
 ## Build & Validate
@@ -46,11 +39,7 @@ Both sdist and wheel should show `PASSED`.
 ## Smoke Test
 
 ```bash
-uv venv /tmp/kd-smoke --python 3.12
-uv pip install --python /tmp/kd-smoke/bin/python dist/kingdom_cli-X.Y.Z-py3-none-any.whl
-/tmp/kd-smoke/bin/kd --help
-/tmp/kd-smoke/bin/kd doctor
-rm -rf /tmp/kd-smoke
+bash scripts/smoke.sh dist/kingdom_cli-X.Y.Z-py3-none-any.whl
 ```
 
 ## Merge & Release
@@ -62,9 +51,7 @@ Version Bump` workflow automatically:
    checked-in `docs/releases/X.Y.Z.md` file exists.
 2. It runs pre-commit, the full test suite, and the documented CLI smoke test,
    then builds the sdist and wheel and validates both artifacts before
-   publication. The branch-local `kd status --check` gate runs before merge, as
-   described above, because runtime workspace selection is intentionally not
-   committed to the repository.
+   publication.
 3. The checked-in release notes become the GitHub Release body, then the
    validated artifacts are uploaded to GitHub and PyPI.
 4. Verify:

@@ -1,6 +1,6 @@
 """Configuration system for Kingdom.
 
-Loads agent definitions, council composition, peasant settings, and per-phase
+Loads agent definitions, council composition, and per-phase
 prompts from ``.kd/config.json``. All fields are optional — sensible defaults
 are provided for zero-config operation.
 """
@@ -12,7 +12,7 @@ import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from kingdom.state import find_kd_base_from_git_worktrees, state_root
+from kingdom.state import project_checkout, state_root
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -36,9 +36,7 @@ class PromptsConfig:
     """Per-phase default prompts applied to all agents."""
 
     council: str = ""
-    design: str = ""
     review: str = ""
-    peasant: str = ""
 
 
 @dataclass
@@ -75,34 +73,12 @@ class CouncilConfig:
 
 
 @dataclass
-class PeasantConfig:
-    """Peasant worker settings."""
-
-    agent: str = "claude"
-    max_iterations: int = 50
-
-
-@dataclass
-class LordConfig:
-    """Lord (epic supervisor) settings.
-
-    ``agent`` falls back to ``peasant.agent`` when unset (empty string).
-    ``max_cycles`` caps how many LLM agent calls the lord makes per run.
-    """
-
-    agent: str = ""
-    max_cycles: int = 200
-
-
-@dataclass
 class KingdomConfig:
     """Top-level configuration, loaded from .kd/config.json."""
 
     agents: dict[str, AgentDef] = field(default_factory=dict)
     prompts: PromptsConfig = field(default_factory=PromptsConfig)
     council: CouncilConfig = field(default_factory=CouncilConfig)
-    peasant: PeasantConfig = field(default_factory=PeasantConfig)
-    lord: LordConfig = field(default_factory=LordConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -122,8 +98,6 @@ def default_config() -> KingdomConfig:
         agents=agents,
         prompts=PromptsConfig(),
         council=CouncilConfig(members=list(agents), review_members=list(agents)),
-        peasant=PeasantConfig(agent="claude"),
-        lord=LordConfig(agent="claude"),
     )
 
 
@@ -151,8 +125,6 @@ VALID_COUNCIL_KEYS = {
 VALID_ASK_KEYS = {"mode", "auto_messages"}
 VALID_CHAT_KEYS = {"mode", "auto_rounds"}
 DEPRECATED_COUNCIL_KEYS = {"auto_messages", "mode", "chat_mode", "chat_auto_rounds"}
-VALID_PEASANT_KEYS = {"agent", "max_iterations"}
-VALID_LORD_KEYS = {"agent", "max_cycles"}
 VALID_TOP_KEYS = {"agents", "prompts", "council", "peasant", "lord"}
 VALID_AGENT_PROMPT_PHASES = {"council", "design", "review", "peasant"}
 
@@ -192,6 +164,7 @@ def validate_agent(name: str, data: dict) -> AgentDef:
     bad_phases = set(prompts) - VALID_AGENT_PROMPT_PHASES
     if bad_phases:
         raise ValueError(f"Unknown prompt phases in agents.{name}.prompts: {', '.join(sorted(bad_phases))}")
+    prompts = {key: value for key, value in prompts.items() if key in {"council", "review"}}
     for phase, val in prompts.items():
         if not isinstance(val, str):
             raise ValueError(f"agents.{name}.prompts.{phase} must be a string, got {type(val).__name__}")
@@ -226,15 +199,13 @@ def validate_agent(name: str, data: dict) -> AgentDef:
 def validate_prompts(data: dict) -> PromptsConfig:
     """Validate and construct a PromptsConfig from a raw dict."""
     check_unknown_keys(data, VALID_PROMPTS_KEYS, "prompts")
-    for key in VALID_PROMPTS_KEYS:
+    for key in ("council", "review"):
         val = data.get(key)
         if val is not None and not isinstance(val, str):
             raise ValueError(f"prompts.{key} must be a string, got {type(val).__name__}")
     return PromptsConfig(
         council=data.get("council", ""),
-        design=data.get("design", ""),
         review=data.get("review", ""),
-        peasant=data.get("peasant", ""),
     )
 
 
@@ -360,45 +331,11 @@ def validate_council(data: dict) -> CouncilConfig:
     )
 
 
-def validate_peasant(data: dict) -> PeasantConfig:
-    """Validate and construct a PeasantConfig from a raw dict."""
-    check_unknown_keys(data, VALID_PEASANT_KEYS, "peasant")
-
-    agent = data.get("agent", "claude")
-    if not isinstance(agent, str):
-        raise ValueError(f"peasant.agent must be a string, got {type(agent).__name__}")
-
-    max_iterations = data.get("max_iterations", 50)
-    if not isinstance(max_iterations, int):
-        raise ValueError(f"peasant.max_iterations must be an integer, got {type(max_iterations).__name__}")
-    if max_iterations <= 0:
-        raise ValueError(f"peasant.max_iterations must be positive, got {max_iterations}")
-
-    return PeasantConfig(agent=agent, max_iterations=max_iterations)
-
-
-def validate_lord(data: dict) -> LordConfig:
-    """Validate and construct a LordConfig from a raw dict."""
-    check_unknown_keys(data, VALID_LORD_KEYS, "lord")
-
-    agent = data.get("agent", "")
-    if not isinstance(agent, str):
-        raise ValueError(f"lord.agent must be a string, got {type(agent).__name__}")
-
-    max_cycles = data.get("max_cycles", 200)
-    if not isinstance(max_cycles, int):
-        raise ValueError(f"lord.max_cycles must be an integer, got {type(max_cycles).__name__}")
-    if max_cycles <= 0:
-        raise ValueError(f"lord.max_cycles must be positive, got {max_cycles}")
-
-    return LordConfig(agent=agent, max_cycles=max_cycles)
-
-
 def validate_config(data: dict) -> KingdomConfig:
     """Validate a raw dict and construct a KingdomConfig.
 
     Merges user-provided agents with built-in defaults. Validates types,
-    required fields, and cross-references (council members and peasant agent
+    required fields, and cross-references (council members
     must reference defined agents).
 
     Raises:
@@ -442,22 +379,6 @@ def validate_config(data: dict) -> KingdomConfig:
     if not council.review_members:
         council = replace(council, review_members=list(council.members))
 
-    # Peasant
-    peasant_data = data.get("peasant", {})
-    if not isinstance(peasant_data, dict):
-        raise ValueError(f"peasant must be an object, got {type(peasant_data).__name__}")
-    peasant = validate_peasant(peasant_data)
-
-    # Lord
-    lord_data = data.get("lord", {})
-    if not isinstance(lord_data, dict):
-        raise ValueError(f"lord must be an object, got {type(lord_data).__name__}")
-    lord = validate_lord(lord_data)
-
-    # Resolve lord.agent fallback: default to peasant.agent when unset
-    if not lord.agent:
-        lord = replace(lord, agent=peasant.agent)
-
     # Cross-reference validation
     defined = set(agents)
     for member in council.members:
@@ -471,16 +392,7 @@ def validate_config(data: dict) -> KingdomConfig:
                 "council.review_members references undefined agent "
                 f"'{member}'. Defined agents: {', '.join(sorted(defined))}"
             )
-    if peasant.agent not in defined:
-        raise ValueError(
-            f"peasant.agent references undefined agent '{peasant.agent}'. Defined agents: {', '.join(sorted(defined))}"
-        )
-    if lord.agent not in defined:
-        raise ValueError(
-            f"lord.agent references undefined agent '{lord.agent}'. Defined agents: {', '.join(sorted(defined))}"
-        )
-
-    return KingdomConfig(agents=agents, prompts=prompts, council=council, peasant=peasant, lord=lord)
+    return KingdomConfig(agents=agents, prompts=prompts, council=council)
 
 
 # ---------------------------------------------------------------------------
@@ -495,13 +407,7 @@ def config_source_path(base: Path) -> Path:
     if not (base / ".git").is_file() or (explicit_base and Path(explicit_base).resolve() == base.resolve()):
         return local_path
 
-    owner = find_kd_base_from_git_worktrees(base)
-    if owner is None:
-        raise ValueError(
-            f"Cannot resolve repository-owner config for linked checkout {base}. "
-            "Restore git worktree discovery or set KD_BASE to the intended checkout."
-        )
-    return state_root(owner) / "config.json"
+    return state_root(project_checkout(base)) / "config.json"
 
 
 def load_raw_config(base: Path, *, config_path: Path | None = None) -> dict:

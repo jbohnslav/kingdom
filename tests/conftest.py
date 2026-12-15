@@ -6,9 +6,8 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from legacy import ensure_branch_layout, set_current_run
 from typer.testing import CliRunner
-
-from kingdom.state import ensure_branch_layout, set_current_run
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

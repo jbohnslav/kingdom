@@ -6,13 +6,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from legacy import ensure_branch_layout
 
 from kingdom.agent import AgentConfig, resolve_agent
 from kingdom.config import DEFAULT_AGENTS
 from kingdom.council.base import AgentResponse, CouncilMember
 from kingdom.council.council import Council
 from kingdom.session import get_agent_state, update_agent_state
-from kingdom.state import ensure_branch_layout
 
 PREAMBLE = CouncilMember.COUNCIL_PREAMBLE
 

@@ -14,18 +14,17 @@ from kingdom.cli.council import council_app
 from kingdom.council import Council
 from kingdom.council.base import AgentResponse
 from kingdom.session import get_current_thread, set_current_thread
-from kingdom.state import ensure_branch_layout, set_current_run
+from kingdom.state import ensure_base_layout
 from kingdom.thread import list_messages
 
 runner = CliRunner()
 
-BRANCH = "feature/council-test"
+BRANCH = ""
 
 
 def setup_project(base: Path) -> None:
     """Create a minimal project ready for council commands."""
-    ensure_branch_layout(base, BRANCH)
-    set_current_run(base, BRANCH)
+    ensure_base_layout(base)
 
 
 def mock_council_query(responses: dict[str, AgentResponse]):
@@ -83,18 +82,6 @@ def make_responses(*names: str) -> dict[str, AgentResponse]:
 
 
 class TestCouncilAsk:
-    def test_ask_without_active_session_shows_guidance(self) -> None:
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            ensure_branch_layout(base, BRANCH)
-
-            result = runner.invoke(council_app, ["ask", "Question"])
-
-            assert result.exit_code == 1
-            assert "No active session" in result.output
-            assert "kd start <feature>" in result.output
-            assert "Traceback" not in result.output
-
     def test_ask_creates_thread_on_first_use(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()
@@ -517,18 +504,6 @@ class TestCouncilShowPagination:
 
 
 class TestCouncilList:
-    def test_list_without_active_session_shows_guidance(self) -> None:
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            ensure_branch_layout(base, BRANCH)
-
-            result = runner.invoke(council_app, ["list"])
-
-            assert result.exit_code == 1
-            assert "No active session" in result.output
-            assert "kd start <feature>" in result.output
-            assert "Traceback" not in result.output
-
     def test_list_no_threads(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()
@@ -1239,18 +1214,6 @@ def init_git_repo():
 
 
 class TestCouncilReview:
-    def test_review_without_active_session_shows_guidance(self) -> None:
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            ensure_branch_layout(base, BRANCH)
-
-            result = runner.invoke(council_app, ["review", "--base", "master"])
-
-            assert result.exit_code == 1
-            assert "No active session" in result.output
-            assert "kd start <feature>" in result.output
-            assert "Traceback" not in result.output
-
     def test_review_untracked_only_exits_with_recovery(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()

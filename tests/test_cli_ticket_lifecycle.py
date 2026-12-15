@@ -4,29 +4,19 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event, current_thread
 from unittest.mock import patch
 
 import pytest
-from click import unstyle
 from typer.testing import CliRunner
 
-from kingdom.cli.ticket import ticket_app, ticket_pull, ticket_reopen, ticket_start
-from kingdom.doctor import binding_issues, execution_context_issues
+from kingdom.cli.ticket import ticket_app
 from kingdom.state import (
-    ExecutionContext,
     archive_root,
     backlog_root,
     branch_root,
-    clear_ticket_execution_contexts,
-    ensure_branch_layout,
-    list_execution_contexts,
     read_execution_ticket_context,
-    record_execution_ticket_context,
     resolve_execution_context,
 )
 from kingdom.ticket import Ticket, find_ticket, read_ticket, write_ticket
@@ -189,7 +179,7 @@ class TestTicketCreate:
         lines = result.output.strip().splitlines()
         assert len(lines) == 2
         assert lines[1].endswith(".md")
-        assert "backlog" in lines[1]
+        assert Path(lines[1]).parent == cli_project / ".kd/tickets"
         assert Path(lines[1]).exists()
 
 
@@ -197,7 +187,7 @@ class TestTicketCreateOptions:
     """Tests for new create options: --parent, --tags."""
 
     def test_create_with_parent(self, cli_project: Path) -> None:
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
+        tickets_dir = cli_project / ".kd/tickets"
         write_ticket(
             Ticket(id="aaaa", status="open", title="Parent", body="", created=datetime.now(UTC)),
             tickets_dir / "aaaa.md",
@@ -215,7 +205,7 @@ class TestTicketCreateOptions:
         result = runner.invoke(ticket_app, ["create", "Tagged ticket", "--tags", "frontend,polish"])
         assert result.exit_code == 0
 
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
+        tickets_dir = cli_project / ".kd/tickets"
         created_files = list(tickets_dir.glob("*.md"))
         assert len(created_files) == 1
         ticket = read_ticket(created_files[0])
@@ -229,7 +219,7 @@ class TestTicketCreateOptions:
         )
         assert result.exit_code == 0, result.output
 
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
+        tickets_dir = cli_project / ".kd/tickets"
         created_files = list(tickets_dir.glob("*.md"))
         assert len(created_files) == 1
         ticket = read_ticket(created_files[0])
@@ -253,7 +243,7 @@ class TestTicketCreateOptions:
         )
         assert result.exit_code == 0, result.output
 
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
+        tickets_dir = cli_project / ".kd/tickets"
         created_files = list(tickets_dir.glob("*.md"))
         assert len(created_files) == 1
         ticket = read_ticket(created_files[0])
@@ -269,440 +259,13 @@ class TestTicketCreateOptions:
         )
         assert result.exit_code == 0, result.output
 
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
+        tickets_dir = cli_project / ".kd/tickets"
         created_files = list(tickets_dir.glob("*.md"))
         assert len(created_files) == 1
         ticket = read_ticket(created_files[0])
         assert "## Acceptance Criteria" in ticket.body
         assert "- [ ]" in ticket.body
         assert ticket.body.startswith("Some description")
-
-
-class TestTicketCloseArchive:
-    def test_close_backlog_ticket_archives(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        path = create_ticket_in(backlog_dir, "arch")
-
-        result = runner.invoke(ticket_app, ["close", "arch"])
-
-        assert result.exit_code == 0, result.output
-        assert "closed" in result.output
-        # Should have moved to archive
-        assert not path.exists()
-        archived = archive_root(cli_project) / "backlog" / "tickets" / "arch.md"
-        assert archived.exists()
-
-    def test_close_branch_ticket_stays_in_place(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        path = create_ticket_in(branch_dir, "stay")
-
-        result = runner.invoke(ticket_app, ["close", "stay"])
-
-        assert result.exit_code == 0, result.output
-        # Should still be in the branch
-        assert path.exists()
-
-    def test_reopen_archived_backlog_ticket_restores(self, cli_project: Path) -> None:
-        # Create a closed ticket directly in archive
-        archive_dir = archive_root(cli_project) / "backlog" / "tickets"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        ticket = Ticket(
-            id="rest",
-            status="closed",
-            title="Archived ticket",
-            body="Body",
-            created=datetime.now(UTC),
-        )
-        archived_path = archive_dir / "rest.md"
-        write_ticket(ticket, archived_path)
-
-        result = runner.invoke(ticket_app, ["reopen", "rest"])
-
-        assert result.exit_code == 0, result.output
-        # Should have moved back to backlog
-        assert not archived_path.exists()
-        restored = backlog_root(cli_project) / "tickets" / "rest.md"
-        assert restored.exists()
-
-    def test_start_archived_backlog_ticket_restores(self, cli_project: Path) -> None:
-        # Create a closed ticket in archive
-        archive_dir = archive_root(cli_project) / "backlog" / "tickets"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        ticket = Ticket(
-            id="strt",
-            status="closed",
-            title="Start me",
-            body="Body",
-            created=datetime.now(UTC),
-        )
-        archived_path = archive_dir / "strt.md"
-        write_ticket(ticket, archived_path)
-
-        with patch.dict(os.environ, {"TERM_SESSION_ID": "archived-backlog-terminal-test"}, clear=True):
-            result = runner.invoke(ticket_app, ["start", "strt"])
-
-            assert result.exit_code == 0, result.output
-            context = read_execution_ticket_context(cli_project, resolve_execution_context())
-
-        assert not archived_path.exists()
-        restored = backlog_root(cli_project) / "tickets" / "strt.md"
-        assert restored.exists()
-        assert context is not None
-        assert context["ticket_id"] == "strt"
-        assert context["location"] == "backlog"
-
-    def test_start_assigns_ticket_to_execution_context(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        ticket_path = create_ticket_in(branch_dir, "hand")
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "assignment-session"}, clear=True):
-            result = runner.invoke(ticket_app, ["start", "hand"])
-            context = resolve_execution_context()
-
-        assert result.exit_code == 0, result.output
-        assert context is not None
-        ticket = read_ticket(ticket_path)
-        assert ticket.status == "in_progress"
-        assert ticket.assignee == context.context_id
-
-    def test_start_overwrites_existing_assignee_with_context(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        ticket = Ticket(
-            id="asgn",
-            status="open",
-            title="Assigned elsewhere",
-            body="",
-            assignee="alice",
-            created=datetime.now(UTC),
-        )
-        ticket_path = branch_dir / "asgn.md"
-        write_ticket(ticket, ticket_path)
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "replacement-session"}, clear=True):
-            result = runner.invoke(ticket_app, ["start", "asgn"])
-            context = resolve_execution_context()
-
-        assert result.exit_code == 0, result.output
-        assert context is not None
-        assert read_ticket(ticket_path).assignee == context.context_id
-
-    def test_concurrent_starts_by_one_context_leave_one_ticket_bound(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        first_path = create_ticket_in(branch_dir, "race-a")
-        second_path = create_ticket_in(branch_dir, "race-b")
-        context = resolve_execution_context(
-            session_id="shared-owner",
-            host="codex",
-            cwd=cli_project,
-            prefer_session_id=True,
-        )
-        assert context is not None
-
-        first_reached_record = Event()
-        second_finished_record = Event()
-        release_first = Event()
-
-        def delayed_record(
-            base: Path,
-            current: ExecutionContext,
-            ticket_id: str,
-            *,
-            feature: str,
-            location: str | None = None,
-        ) -> None:
-            if current_thread().name.endswith("_0"):
-                first_reached_record.set()
-                assert release_first.wait(timeout=2)
-            record_execution_ticket_context(
-                base,
-                current,
-                ticket_id,
-                feature=feature,
-                location=location,
-            )
-            if current_thread().name.endswith("_1"):
-                second_finished_record.set()
-
-        with (
-            patch("kingdom.cli.ticket.resolve_execution_context", return_value=context),
-            patch("kingdom.cli.ticket.record_execution_ticket_context", side_effect=delayed_record),
-            ThreadPoolExecutor(max_workers=2, thread_name_prefix="starter") as pool,
-        ):
-            first_future = pool.submit(ticket_start, "race-a")
-            assert first_reached_record.wait(timeout=2)
-            second_future = pool.submit(ticket_start, "race-b")
-            assert not second_finished_record.wait(timeout=0.5)
-            release_first.set()
-            first_future.result(timeout=2)
-            second_future.result(timeout=2)
-
-        binding = read_execution_ticket_context(cli_project, context)
-        assert read_ticket(first_path).assignee is None
-        assert read_ticket(second_path).assignee == context.context_id
-        assert binding is not None
-        assert binding["ticket_id"] == "race-b"
-        assert binding_issues(cli_project) == []
-        assert execution_context_issues(cli_project) == []
-
-    def test_concurrent_reassignment_does_not_unassign_new_owner(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        next_path = create_ticket_in(branch_dir, "next")
-        previous_path = create_ticket_in(branch_dir, "previous")
-        first = resolve_execution_context(
-            session_id="first-owner",
-            host="codex",
-            cwd=cli_project,
-            prefer_session_id=True,
-        )
-        second = resolve_execution_context(
-            session_id="second-owner",
-            host="codex",
-            cwd=cli_project,
-            prefer_session_id=True,
-        )
-        assert first is not None
-        assert second is not None
-        previous = read_ticket(previous_path)
-        previous.status = "in_progress"
-        previous.assignee = first.context_id
-        write_ticket(previous, previous_path)
-        record_execution_ticket_context(
-            cli_project,
-            first,
-            previous.id,
-            feature=BRANCH,
-            location=f"branch:{BRANCH}",
-        )
-
-        first_reached_stale_write = Event()
-        second_finished = Event()
-        release_first = Event()
-
-        def current_context() -> ExecutionContext:
-            return first if current_thread().name.endswith("_0") else second
-
-        def delayed_write(ticket: Ticket, path: Path) -> None:
-            if current_thread().name.endswith("_0") and ticket.id == previous.id and ticket.assignee is None:
-                first_reached_stale_write.set()
-                assert release_first.wait(timeout=2)
-            write_ticket(ticket, path)
-
-        def start_as_second() -> None:
-            ticket_start(previous.id)
-            second_finished.set()
-
-        with (
-            patch("kingdom.cli.ticket.resolve_execution_context", side_effect=current_context),
-            patch("kingdom.cli.ticket.write_ticket", side_effect=delayed_write),
-            ThreadPoolExecutor(max_workers=2, thread_name_prefix="starter") as pool,
-        ):
-            first_future = pool.submit(ticket_start, "next")
-            assert first_reached_stale_write.wait(timeout=2)
-            second_future = pool.submit(start_as_second)
-            assert not second_finished.wait(timeout=0.5)
-            release_first.set()
-            first_future.result(timeout=2)
-            second_future.result(timeout=2)
-
-        contexts = {
-            binding["context_id"]: binding["ticket_id"]
-            for binding in list_execution_contexts(cli_project, feature=BRANCH)
-            if binding.get("active") and binding.get("ticket_id")
-        }
-        assert read_ticket(next_path).assignee == first.context_id
-        assert read_ticket(previous_path).assignee == second.context_id
-        assert contexts == {
-            first.context_id: "next",
-            second.context_id: previous.id,
-        }
-        assert binding_issues(cli_project) == []
-        assert execution_context_issues(cli_project) == []
-
-    def test_pull_start_serializes_with_direct_start(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        direct_path = create_ticket_in(branch_dir, "direct-race")
-        pulled_path = create_ticket_in(backlog_root(cli_project) / "tickets", "pull-race")
-        context = resolve_execution_context(
-            session_id="shared-pull-owner",
-            host="codex",
-            cwd=cli_project,
-            prefer_session_id=True,
-        )
-        assert context is not None
-
-        direct_reached_record = Event()
-        pull_finished = Event()
-        release_direct = Event()
-
-        def delayed_record(
-            base: Path,
-            current: ExecutionContext,
-            ticket_id: str,
-            *,
-            feature: str,
-            location: str | None = None,
-        ) -> None:
-            if current_thread().name.endswith("_0"):
-                direct_reached_record.set()
-                assert release_direct.wait(timeout=2)
-            record_execution_ticket_context(
-                base,
-                current,
-                ticket_id,
-                feature=feature,
-                location=location,
-            )
-
-        def pull_and_start() -> None:
-            ticket_pull(["pull-race"], start=True)
-            pull_finished.set()
-
-        with (
-            patch("kingdom.cli.ticket.resolve_execution_context", return_value=context),
-            patch("kingdom.cli.ticket.record_execution_ticket_context", side_effect=delayed_record),
-            ThreadPoolExecutor(max_workers=2, thread_name_prefix="starter") as pool,
-        ):
-            direct_future = pool.submit(ticket_start, "direct-race")
-            assert direct_reached_record.wait(timeout=2)
-            pull_future = pool.submit(pull_and_start)
-            assert not pull_finished.wait(timeout=0.5)
-            release_direct.set()
-            direct_future.result(timeout=2)
-            pull_future.result(timeout=2)
-
-        pulled_path = branch_dir / pulled_path.name
-        binding = read_execution_ticket_context(cli_project, context)
-        assert read_ticket(direct_path).assignee is None
-        assert read_ticket(pulled_path).assignee == context.context_id
-        assert binding is not None
-        assert binding["ticket_id"] == "pull-race"
-        assert binding_issues(cli_project) == []
-        assert execution_context_issues(cli_project) == []
-
-    def test_reopen_serializes_ticket_clear_with_direct_start(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        ticket_path = create_ticket_in(branch_dir, "reopen-race")
-        ticket = read_ticket(ticket_path)
-        ticket.status = "closed"
-        ticket.closed_at = datetime.now(UTC)
-        ticket.resolution = "completed"
-        write_ticket(ticket, ticket_path)
-        reopening = resolve_execution_context(
-            session_id="reopening-owner",
-            host="codex",
-            cwd=cli_project,
-            prefer_session_id=True,
-        )
-        starting = resolve_execution_context(
-            session_id="starting-owner",
-            host="codex",
-            cwd=cli_project,
-            prefer_session_id=True,
-        )
-        assert reopening is not None
-        assert starting is not None
-
-        reopen_reached_clear = Event()
-        start_finished = Event()
-        release_reopen = Event()
-
-        def current_context() -> ExecutionContext:
-            return reopening if current_thread().name.endswith("_0") else starting
-
-        def delayed_clear(base: Path, ticket_id: str, *, now: datetime | None = None) -> list[str]:
-            if current_thread().name.endswith("_0"):
-                reopen_reached_clear.set()
-                assert release_reopen.wait(timeout=2)
-            return clear_ticket_execution_contexts(base, ticket_id, now=now)
-
-        def start_ticket() -> None:
-            ticket_start("reopen-race")
-            start_finished.set()
-
-        with (
-            patch("kingdom.cli.ticket.resolve_execution_context", side_effect=current_context),
-            patch("kingdom.cli.ticket.clear_ticket_execution_contexts", side_effect=delayed_clear),
-            ThreadPoolExecutor(max_workers=2, thread_name_prefix="starter") as pool,
-        ):
-            reopen_future = pool.submit(ticket_reopen, "reopen-race")
-            assert reopen_reached_clear.wait(timeout=2)
-            start_future = pool.submit(start_ticket)
-            assert not start_finished.wait(timeout=0.5)
-            release_reopen.set()
-            reopen_future.result(timeout=2)
-            start_future.result(timeout=2)
-
-        binding = read_execution_ticket_context(cli_project, starting)
-        ticket = read_ticket(ticket_path)
-        assert ticket.status == "in_progress"
-        assert ticket.assignee == starting.context_id
-        assert binding is not None
-        assert binding["ticket_id"] == ticket.id
-        assert binding_issues(cli_project) == []
-        assert execution_context_issues(cli_project) == []
-
-    def test_start_without_active_session_does_not_mutate_ticket(self) -> None:
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            branch_dir = branch_root(base, BRANCH) / "tickets"
-            ticket_path = create_ticket_in(branch_dir, "nope")
-
-            result = runner.invoke(ticket_app, ["start", "nope"])
-
-            assert result.exit_code == 1
-            assert "No active session" in result.output
-            ticket = read_ticket(ticket_path)
-            assert ticket.status == "open"
-            assert ticket.assignee is None
-
-    def test_start_records_execution_ticket_context(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        create_ticket_in(branch_dir, "term")
-
-        with patch.dict(os.environ, {"TERM_SESSION_ID": "terminal-ticket-test"}, clear=True):
-            result = runner.invoke(ticket_app, ["start", "term"])
-
-            assert result.exit_code == 0, result.output
-            context = read_execution_ticket_context(cli_project, resolve_execution_context())
-
-        assert context is not None
-        assert context["ticket_id"] == "term"
-        assert context["feature"] == "feature-ticket-test"
-        assert context["location"] == "branch:feature-ticket-test"
-
-    def test_start_records_backlog_execution_ticket_context_location(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        create_ticket_in(backlog_dir, "bctx")
-
-        with patch.dict(os.environ, {"TERM_SESSION_ID": "backlog-terminal-ticket-test"}, clear=True):
-            result = runner.invoke(ticket_app, ["start", "bctx"])
-
-            assert result.exit_code == 0, result.output
-            context = read_execution_ticket_context(cli_project, resolve_execution_context())
-
-        assert context is not None
-        assert context["ticket_id"] == "bctx"
-        assert context["feature"] == "feature-ticket-test"
-        assert context["location"] == "backlog"
-
-    def test_start_records_archived_branch_execution_ticket_context_location(self, cli_project: Path) -> None:
-        archive_dir = archive_root(cli_project) / "old-feature" / "tickets"
-        create_ticket_in(archive_dir, "actx")
-
-        with patch.dict(os.environ, {"TERM_SESSION_ID": "archived-branch-terminal-test"}, clear=True):
-            result = runner.invoke(ticket_app, ["start", "actx"])
-
-            assert result.exit_code == 0, result.output
-            context = read_execution_ticket_context(cli_project, resolve_execution_context())
-
-        ticket = read_ticket(archive_dir / "actx.md")
-        assert ticket.status == "in_progress"
-        assert ticket.assignee is not None
-        assert ticket.assignee.startswith("terminal:")
-        assert context is not None
-        assert context["ticket_id"] == "actx"
-        assert context["feature"] == "feature-ticket-test"
-        assert context["location"] == "archive:old-feature"
 
 
 class TestTicketStatus:
@@ -727,7 +290,7 @@ class TestTicketStatus:
         assert result.exit_code == 0, result.output
         assert "in_review → waiting" in result.output
 
-    def test_status_leaving_in_progress_clears_native_assignee(self, cli_project: Path) -> None:
+    def test_blocked_ticket_keeps_session_focus(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
         path = create_ticket_in(branch_dir, "unassign")
 
@@ -741,7 +304,7 @@ class TestTicketStatus:
 
         assert result.exit_code == 0, result.output
         assert read_ticket(path).assignee is None
-        assert binding is None
+        assert binding["ticket_id"] == "unassign"
 
 
 class TestTicketCloseIdempotent:
@@ -1210,7 +773,7 @@ class TestTicketLifecycleHistory:
 
 
 class TestTicketContextLifecycle:
-    def test_start_without_execution_context_does_not_mutate_ticket(self, cli_project: Path) -> None:
+    def test_start_without_execution_context_warns_and_starts(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
         ticket_path = create_ticket_in(branch_dir, "noctx")
 
@@ -1220,9 +783,9 @@ class TestTicketContextLifecycle:
         ):
             result = runner.invoke(ticket_app, ["start", "noctx"])
 
-        assert result.exit_code == 1
+        assert result.exit_code == 0
         assert "Set KD_CONTEXT" in result.output
-        assert read_ticket(ticket_path).status == "open"
+        assert read_ticket(ticket_path).status == "in_progress"
 
     def test_close_clears_execution_context_binding(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
@@ -1243,7 +806,7 @@ class TestTicketContextLifecycle:
             current = runner.invoke(ticket_app, ["current"])
 
             assert current.exit_code == 1
-            assert "No ticket bound" in current.output
+            assert "No current ticket" in current.output
 
     def test_reopen_clears_terminal_binding_retained_after_interrupted_close(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
@@ -1266,7 +829,7 @@ class TestTicketContextLifecycle:
             assert result.exit_code == 0, result.output
             assert read_execution_ticket_context(cli_project, resolve_execution_context()) is None
 
-    def test_start_switches_binding_and_unassigns_previous_ticket(self, cli_project: Path) -> None:
+    def test_start_switches_binding_without_changing_assignees(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
         first_path = create_ticket_in(branch_dir, "one1")
         second_path = create_ticket_in(branch_dir, "two2")
@@ -1278,7 +841,7 @@ class TestTicketContextLifecycle:
 
         assert current.output.strip() == "two2"
         assert read_ticket(first_path).assignee is None
-        assert read_ticket(second_path).assignee is not None
+        assert read_ticket(second_path).assignee is None
 
 
 class TestTicketCloseDuplicate:
@@ -1554,49 +1117,6 @@ class TestTicketCloseUnblocked:
         assert "Unblocked" not in result.output
 
 
-class TestTicketCloseActivePeasantWarning:
-    """Closing a ticket with an active peasant should warn."""
-
-    def test_warns_when_peasant_active(self, cli_project: Path) -> None:
-        from kingdom.session import update_agent_state
-
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        create_ticket_in(branch_dir, "pwrn")
-
-        # Create an active peasant session for this ticket
-        update_agent_state(cli_project, BRANCH, "peasant-pwrn", status="working", ticket="pwrn")
-
-        result = runner.invoke(ticket_app, ["close", "pwrn"])
-
-        assert result.exit_code == 0
-        assert "closed" in result.output
-        assert "Warning" in result.output
-        assert "peasant-pwrn" in result.output
-
-    def test_no_warning_when_no_peasant(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        create_ticket_in(branch_dir, "nop")
-
-        result = runner.invoke(ticket_app, ["close", "nop"])
-
-        assert result.exit_code == 0
-        assert "closed" in result.output
-        assert "Warning" not in result.output
-
-    def test_no_warning_for_stopped_peasant(self, cli_project: Path) -> None:
-        from kingdom.session import update_agent_state
-
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        create_ticket_in(branch_dir, "stp")
-
-        update_agent_state(cli_project, BRANCH, "peasant-stp", status="stopped", ticket="stp")
-
-        result = runner.invoke(ticket_app, ["close", "stp"])
-
-        assert result.exit_code == 0
-        assert "Warning" not in result.output
-
-
 class TestTicketClosed:
     """Tests for kd tk list --closed and kd tk close."""
 
@@ -1712,441 +1232,13 @@ class TestTicketDelete:
         assert "Deleted" in result.output
         assert not path.exists()
 
-    def test_delete_blocked_by_active_peasant(self, cli_project: Path) -> None:
-        from kingdom.session import update_agent_state
-
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        path = create_ticket_in(branch_dir, "del4")
-
-        update_agent_state(cli_project, BRANCH, "peasant-del4", status="working", pid=99999)
-
-        result = runner.invoke(ticket_app, ["delete", "del4", "--force"])
-
-        assert result.exit_code == 1
-        assert "active peasant" in result.output.lower() or "peasant" in result.output.lower()
-        assert path.exists()  # file should NOT have been deleted
-
 
 class TestRemovedCompatibilityCommands:
-    def test_move_has_explicit_branch_destination(self) -> None:
-        result = runner.invoke(ticket_app, ["move", "--help"])
-
-        assert result.exit_code == 0
-        assert "--to-branch" in unstyle(result.output)
-
     def test_add_note_is_unregistered(self) -> None:
         result = runner.invoke(ticket_app, ["add-note", "--help"])
 
         assert result.exit_code == 2
         assert "No such command 'add-note'." in result.output
-
-
-class TestTicketDefer:
-    def test_requires_nonempty_reason_before_moving(self, cli_project: Path) -> None:
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
-        ticket_path = create_ticket_in(tickets_dir, "rsn1")
-
-        missing = runner.invoke(ticket_app, ["defer", "rsn1"])
-        blank = runner.invoke(ticket_app, ["defer", "rsn1", "--reason", "   "])
-
-        assert missing.exit_code != 0
-        assert blank.exit_code == 1
-        assert "non-empty" in blank.output
-        assert ticket_path.exists()
-
-    def test_batch_preflight_prevents_partial_defer(self, cli_project: Path) -> None:
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
-        first_path = create_ticket_in(tickets_dir, "first")
-        closed_path = tickets_dir / "done1.md"
-        write_ticket(
-            Ticket(id="done1", status="closed", title="Closed", body="", created=datetime.now(UTC)),
-            closed_path,
-        )
-
-        result = runner.invoke(
-            ticket_app,
-            ["defer", "first", "done1", "--reason", "Not this sprint"],
-        )
-
-        assert result.exit_code == 1
-        assert "closed" in result.output
-        assert first_path.exists()
-        assert closed_path.exists()
-        assert not (backlog_root(cli_project) / "tickets" / first_path.name).exists()
-
-    def test_rejects_archived_ticket(self, cli_project: Path) -> None:
-        archive_path = archive_root(cli_project) / "old-feature" / "tickets" / "arch.md"
-        write_ticket(
-            Ticket(id="arch", status="closed", title="Archived", body="", created=datetime.now(UTC)),
-            archive_path,
-        )
-
-        result = runner.invoke(ticket_app, ["defer", "arch", "--reason", "Later"])
-
-        assert result.exit_code == 1
-        assert "archived" in result.output
-        assert archive_path.exists()
-
-    def test_defers_ticket_from_another_live_branch(self, cli_project: Path) -> None:
-        other_branch = "feature/other"
-        other_dir = ensure_branch_layout(cli_project, other_branch) / "tickets"
-        source_path = create_ticket_in(other_dir, "other")
-
-        result = runner.invoke(ticket_app, ["defer", "other", "--reason", "Move to another sprint"])
-
-        assert result.exit_code == 0, result.output
-        assert not source_path.exists()
-        destination = backlog_root(cli_project) / "tickets" / source_path.name
-        assert destination.exists()
-        assert f"source: branch:{other_branch.replace('/', '-')}" in read_ticket(destination).body
-
-    def test_rejects_active_peasant(self, cli_project: Path) -> None:
-        from kingdom.session import update_agent_state
-
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
-        ticket_path = create_ticket_in(tickets_dir, "peas")
-        update_agent_state(cli_project, BRANCH, "peasant-peas", status="working", ticket="peas")
-
-        result = runner.invoke(ticket_app, ["defer", "peas", "--reason", "Later"])
-
-        assert result.exit_code == 1
-        assert "active peasant" in result.output
-        assert ticket_path.exists()
-
-    def test_rejects_another_execution_context_owner(self, cli_project: Path) -> None:
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
-        ticket_path = create_ticket_in(tickets_dir, "owned")
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "other-owner"}, clear=True):
-            assert runner.invoke(ticket_app, ["start", "owned"]).exit_code == 0
-            owner = resolve_execution_context()
-            assert owner is not None
-            binding = read_execution_ticket_context(cli_project, owner)
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "caller"}, clear=True):
-            result = runner.invoke(ticket_app, ["defer", "owned", "--reason", "Later"])
-
-        assert result.exit_code == 1
-        assert "owned by another execution context" in result.output
-        assert ticket_path.exists()
-        assert read_execution_ticket_context(cli_project, owner) == binding
-
-    def test_defer_resets_and_preserves_ticket_with_lifecycle_history(self, cli_project: Path) -> None:
-        tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
-        source_path = tickets_dir / "def1.md"
-        write_ticket(
-            Ticket(
-                id="def1",
-                status="open",
-                title="Deferred ticket",
-                body="Original body.\n\n## Worklog\n\n- Existing history",
-                deps=["dep1"],
-                links=["link1"],
-                parent="epic1",
-                created=datetime.now(UTC),
-            ),
-            source_path,
-        )
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "ticket-owner"}, clear=True):
-            assert runner.invoke(ticket_app, ["start", "def1"]).exit_code == 0
-            owner = resolve_execution_context()
-            assert owner is not None
-
-        peer = resolve_execution_context(session_id="peer-session", host="hook", cwd=cli_project)
-        assert peer is not None
-        record_execution_ticket_context(cli_project, peer, "def1", feature=BRANCH)
-        with patch.dict(os.environ, {"KD_CONTEXT": "ticket-owner"}, clear=True):
-            result = runner.invoke(
-                ticket_app,
-                ["defer", "def1", "--reason", "Waiting for upstream"],
-            )
-
-        assert result.exit_code == 0, result.output
-        assert "Deferred def1 to backlog" in result.output
-        assert not source_path.exists()
-        destination = backlog_root(cli_project) / "tickets" / source_path.name
-        ticket = read_ticket(destination)
-        assert ticket.status == "open"
-        assert ticket.assignee is None
-        assert ticket.deps == ["dep1"]
-        assert ticket.links == ["link1"]
-        assert ticket.parent == "epic1"
-        assert "Original body." in ticket.body
-        assert "- Existing history" in ticket.body
-        assert "## Lifecycle" in ticket.body
-        assert owner.context_id in ticket.body
-        assert f"source: branch:{BRANCH.replace('/', '-')}" in ticket.body
-        assert "previous status: in_progress" in ticket.body
-        assert f"previous assignee: {owner.context_id}" in ticket.body
-        assert "Waiting for upstream" in ticket.body
-        assert read_execution_ticket_context(cli_project, owner) is None
-        assert read_execution_ticket_context(cli_project, peer) is None
-
-    def test_already_backlogged_is_idempotent_without_history(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        ticket_path = create_ticket_in(backlog_dir, "later")
-        before = ticket_path.read_bytes()
-
-        result = runner.invoke(ticket_app, ["defer", "later", "--reason", "Still later"])
-
-        assert result.exit_code == 0, result.output
-        assert "already in backlog" in result.output
-        assert ticket_path.read_bytes() == before
-
-
-class TestTicketPull:
-    def test_pull_preserves_markdown_and_relationships_byte_for_byte(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        backlog_dir.mkdir(parents=True, exist_ok=True)
-        source_path = backlog_dir / "meta.md"
-        source = """---
-id: "meta"
-status: open
-deps: [dep1, dep2]
-links: [link1, link2]
-created: 2026-08-03T12:00:00Z
-type: task
-priority: 1
-parent: epic
----
-# Preserve this ticket
-
-Formatting, links, and relationships must survive exactly.
-
-## Worklog
-
-- Existing history
-"""
-        source_path.write_text(source)
-
-        result = runner.invoke(ticket_app, ["pull", "meta"])
-
-        assert result.exit_code == 0, result.output
-        destination = branch_root(cli_project, BRANCH) / "tickets" / "meta.md"
-        assert destination.read_bytes() == source.encode()
-        ticket = read_ticket(destination)
-        assert ticket.deps == ["dep1", "dep2"]
-        assert ticket.links == ["link1", "link2"]
-        assert ticket.parent == "epic"
-
-    def test_pull_single_ticket(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        create_ticket_in(backlog_dir, "pull")
-
-        result = runner.invoke(ticket_app, ["pull", "pull"])
-
-        assert result.exit_code == 0, result.output
-        assert "Pulled pull" in result.output
-        assert "Test ticket" in result.output
-        # Should be on branch now
-        branch_path = branch_root(cli_project, BRANCH) / "tickets" / "pull.md"
-        assert branch_path.exists()
-        # Should not be in backlog
-        assert not (backlog_dir / "pull.md").exists()
-
-    def test_pull_multiple_tickets(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        create_ticket_in(backlog_dir, "aa01")
-        create_ticket_in(backlog_dir, "bb02")
-
-        result = runner.invoke(ticket_app, ["pull", "aa01", "bb02"])
-
-        assert result.exit_code == 0, result.output
-        lines = result.output.strip().split("\n")
-        assert len(lines) == 2
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        assert (branch_dir / "aa01.md").exists()
-        assert (branch_dir / "bb02.md").exists()
-
-    def test_pull_and_start_binds_only_calling_context(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        workspace_dir = branch_root(cli_project, BRANCH)
-        branch_dir = workspace_dir / "tickets"
-        peer_path = create_ticket_in(branch_dir, "peer")
-        target_path = create_ticket_in(backlog_dir, "bind")
-        assert not (workspace_dir / "design.md").exists()
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "peer-session"}, clear=True):
-            assert runner.invoke(ticket_app, ["start", "peer"]).exit_code == 0
-            peer_context = resolve_execution_context()
-            assert peer_context is not None
-            peer_binding = read_execution_ticket_context(cli_project, peer_context)
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "pull-session"}, clear=True):
-            result = runner.invoke(ticket_app, ["pull", "bind", "--start"])
-            pull_context = resolve_execution_context()
-            assert pull_context is not None
-            pull_binding = read_execution_ticket_context(cli_project, pull_context)
-
-        assert result.exit_code == 0, result.output
-        assert "Pulled and started bind" in result.output
-        destination = branch_dir / target_path.name
-        pulled = read_ticket(destination)
-        assert pulled.status == "in_progress"
-        assert pulled.assignee == pull_context.context_id
-        assert pull_binding is not None
-        assert pull_binding["ticket_id"] == "bind"
-        assert pull_binding["location"] == f"branch:{BRANCH.replace('/', '-')}"
-        assert read_execution_ticket_context(cli_project, peer_context) == peer_binding
-        assert read_ticket(peer_path).assignee == peer_context.context_id
-        assert not (workspace_dir / "design.md").exists()
-
-    def test_pull_and_start_without_context_does_not_move_ticket(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        source = create_ticket_in(backlog_dir, "noctx")
-
-        with (
-            patch.dict(os.environ, {}, clear=True),
-            patch("os.ttyname", side_effect=OSError),
-        ):
-            result = runner.invoke(ticket_app, ["pull", "noctx", "--start"])
-
-        assert result.exit_code == 1
-        assert "Set KD_CONTEXT" in result.output
-        assert source.exists()
-        assert not (branch_root(cli_project, BRANCH) / "tickets" / source.name).exists()
-
-    def test_pull_and_start_rejects_multiple_tickets_before_moving(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        first = create_ticket_in(backlog_dir, "one1")
-        second = create_ticket_in(backlog_dir, "two2")
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "pull-session"}, clear=True):
-            result = runner.invoke(ticket_app, ["pull", "one1", "two2", "--start"])
-
-        assert result.exit_code == 1
-        assert "exactly one ticket" in result.output
-        assert first.exists()
-        assert second.exists()
-
-    def test_pull_ticket_already_selected_reports_precise_conflict(self, cli_project: Path) -> None:
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        branch_path = create_ticket_in(branch_dir, "brnc")
-
-        result = runner.invoke(ticket_app, ["pull", "brnc"])
-
-        assert result.exit_code == 1
-        assert "already selected" in result.output
-        assert BRANCH.replace("/", "-") in result.output
-        assert branch_path.exists()
-
-    def test_pull_in_progress_ticket_does_not_steal_binding(self, cli_project: Path) -> None:
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        source = create_ticket_in(backlog_dir, "busy")
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "owner-session"}, clear=True):
-            assert runner.invoke(ticket_app, ["start", "busy"]).exit_code == 0
-            owner_context = resolve_execution_context()
-            assert owner_context is not None
-            owner_binding = read_execution_ticket_context(cli_project, owner_context)
-
-        with patch.dict(os.environ, {"KD_CONTEXT": "pull-session"}, clear=True):
-            result = runner.invoke(ticket_app, ["pull", "busy", "--start"])
-
-        assert result.exit_code == 1
-        assert "already in progress" in result.output
-        assert source.exists()
-        assert read_execution_ticket_context(cli_project, owner_context) == owner_binding
-        assert read_ticket(source).assignee == owner_context.context_id
-
-    def test_pull_not_found_errors(self, cli_project: Path) -> None:
-        result = runner.invoke(ticket_app, ["pull", "nope"])
-
-        assert result.exit_code == 1
-        assert "not found" in result.output
-
-    def test_pull_no_ids_errors(self, cli_project: Path) -> None:
-        """Invoking `kd tk pull` with no IDs must fail, not silently succeed."""
-        result = runner.invoke(ticket_app, ["pull"])
-
-        assert result.exit_code != 0
-        assert "TICKET_IDS" in result.output or "at least one ticket ID" in result.output
-
-    def test_pull_no_active_run_errors(self) -> None:
-        """Pull without an active run should error."""
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            # Don't call setup_project — no active run
-
-            backlog_dir = backlog_root(base) / "tickets"
-            create_ticket_in(backlog_dir, "norun")
-
-            result = runner.invoke(ticket_app, ["pull", "norun"])
-
-            assert result.exit_code == 1
-            assert "No active session." in result.output
-
-    def test_pull_all_flag_is_not_supported(self, cli_project: Path) -> None:
-        result = runner.invoke(ticket_app, ["pull", "--all"])
-
-        assert result.exit_code != 0
-        assert "No such option" in result.output
-
-    def test_pull_partial_failure_no_moves(self, cli_project: Path) -> None:
-        """If second ticket fails validation, first should NOT have moved."""
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        create_ticket_in(backlog_dir, "good")
-        # bad doesn't exist — will fail on second ID
-
-        result = runner.invoke(ticket_app, ["pull", "good", "bad"])
-
-        assert result.exit_code == 1
-        # good should NOT have been moved (two-pass validation)
-        assert (backlog_dir / "good.md").exists()
-
-    def test_pull_duplicate_ids_deduplicates(self, cli_project: Path) -> None:
-        """Duplicate IDs in one pull command should move only once."""
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        create_ticket_in(backlog_dir, "dupe")
-
-        result = runner.invoke(ticket_app, ["pull", "dupe", "dupe"])
-
-        assert result.exit_code == 0, result.output
-        lines = [line for line in result.stdout.strip().split("\n") if line]
-        assert len(lines) == 1
-
-        branch_path = branch_root(cli_project, BRANCH) / "tickets" / "dupe.md"
-        assert branch_path.exists()
-        assert not (backlog_dir / "dupe.md").exists()
-
-    def test_pull_already_on_branch_errors(self, cli_project: Path) -> None:
-        """A destination conflict is caught before other tickets move."""
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        branch_dir = branch_root(cli_project, BRANCH) / "tickets"
-        first = create_ticket_in(backlog_dir, "first")
-        duplicate = create_ticket_in(backlog_dir, "here")
-        create_ticket_in(branch_dir, "here")
-
-        result = runner.invoke(ticket_app, ["pull", "first", "here"])
-
-        assert result.exit_code == 1
-        assert "already selected" in result.output
-        assert first.exists()
-        assert duplicate.exists()
-        assert (branch_dir / "here.md").exists()
-
-    def test_pull_help_describes_backlog_work_selection(self) -> None:
-        result = runner.invoke(ticket_app, ["pull", "--help"])
-        output = unstyle(result.output)
-
-        assert result.exit_code == 0, result.output
-        assert "Select backlog tickets for work" in output
-        assert "--start" in output
-
-    def test_pull_ticket_appears_in_ready(self, cli_project: Path) -> None:
-        """After pulling, the ticket should appear in `tk ready`."""
-        backlog_dir = backlog_root(cli_project) / "tickets"
-        create_ticket_in(backlog_dir, "rdy1")
-
-        # Pull it
-        result = runner.invoke(ticket_app, ["pull", "rdy1"])
-        assert result.exit_code == 0, result.output
-
-        # Now check tk ready
-        result = runner.invoke(ticket_app, ["list", "--ready", "--json"])
-        assert result.exit_code == 0, result.output
-        assert "rdy1" in result.output
 
 
 class TestTicketFind:
@@ -2186,34 +1278,6 @@ class TestTicketFind:
         assert result.exit_code == 1
         assert "Ticket not found" in result.output
         assert "nope" in result.output
-
-    def test_find_from_parallel_worktree_without_kd(self, tmp_path: Path) -> None:
-        main = tmp_path / "kingdom"
-        parallel = tmp_path / "kingdom-fixes"
-        main.mkdir()
-        parallel.mkdir()
-        (parallel / ".git").write_text("gitdir: ../kingdom/.git/worktrees/kingdom-fixes\n", encoding="utf-8")
-        ensure_branch_layout(main, BRANCH)
-        ticket_path = create_ticket_in(branch_root(main, BRANCH) / "tickets", "wt")
-
-        def fake_run(cmd, **kwargs):
-            if cmd == ["git", "rev-parse", "--show-toplevel"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{parallel}\n", stderr="")
-            if cmd == ["git", "worktree", "list", "--porcelain"]:
-                output = f"worktree {main}\nHEAD abc\n\nworktree {parallel}\nHEAD def\n"
-                return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
-            if cmd == ["git", "rev-parse", "--abbrev-ref", "HEAD"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{BRANCH}\n", stderr="")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        with (
-            patch("kingdom.state.Path.cwd", return_value=parallel),
-            patch("kingdom.state.subprocess.run", side_effect=fake_run),
-        ):
-            result = runner.invoke(ticket_app, ["find", "wt"])
-
-        assert result.exit_code == 0, result.output
-        assert result.output.strip() == str(ticket_path.resolve())
 
 
 class TestTicketParent:

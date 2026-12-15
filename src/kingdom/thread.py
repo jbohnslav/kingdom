@@ -1,12 +1,9 @@
 """Thread model for agent conversations.
 
-Threads are named conversations between agents. Council discussions,
-peasant work sessions, and direct messages are all threads.
-
-A thread is a directory under `.kd/branches/<branch>/threads/<thread-id>/`
+New conversations live under .kd/threads/<thread-id>/
 containing:
   - thread.json   — metadata (members, pattern, created_at) [gitignored]
-  - 0001-king.md  — sequential message files [tracked]
+  - 0001-king.md  — sequential message files
   - 0002-claude.md
 
 Message files use YAML frontmatter + markdown body:
@@ -132,6 +129,8 @@ def list_all_branch_names(base: Path) -> list[tuple[str, bool]]:
     Returns list of (branch_name, is_archived) tuples.
     """
     result: list[tuple[str, bool]] = []
+    if threads_root(base, "").exists():
+        result.append(("", False))
     broot = branches_root(base)
     if broot.exists():
         for entry in sorted(broot.iterdir()):

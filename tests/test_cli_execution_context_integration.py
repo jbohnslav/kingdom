@@ -8,18 +8,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy import ensure_branch_layout, set_current_run
 from typer.testing import CliRunner
 
 from kingdom.cli import app
 from kingdom.cli.ticket import ticket_app
-from kingdom.state import (
-    branch_root,
-    ensure_branch_layout,
-    execution_context_path,
-    resolve_execution_context,
-    set_current_run,
-    write_json,
-)
+from kingdom.state import branch_root, execution_context_path, resolve_execution_context, write_json
 from kingdom.ticket import Ticket, read_ticket, write_ticket
 
 runner = CliRunner()
@@ -128,7 +122,7 @@ def test_reused_terminal_switches_only_its_own_binding() -> None:
         assert second.exit_code == 0, second.output
         assert current.output.strip() == "next"
         assert read_ticket(tickets_dir / "old1.md").assignee is None
-        assert (read_ticket(tickets_dir / "next.md").assignee or "").startswith("terminal:")
+        assert read_ticket(tickets_dir / "next.md").assignee is None
 
 
 def test_pruned_stale_terminal_binding_cannot_resurrect() -> None:
@@ -150,7 +144,7 @@ def test_pruned_stale_terminal_binding_cannot_resurrect() -> None:
 
         prune_result = runner.invoke(app, ["status", "--prune-stale", "--stale-hours", "24"])
         assert prune_result.exit_code == 0, prune_result.output
-        assert "Pruned 1 stale execution context" in prune_result.output
+        assert "Pruned 1 stale session" in prune_result.output
         assert not context_path.exists()
         assert read_ticket(tickets_dir / "stale.md").status == "in_progress"
 

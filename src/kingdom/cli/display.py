@@ -20,7 +20,8 @@ def styled_echo(message: str, *, fg: str | None = None, err: bool = False) -> No
 
 def print_error(message: str) -> None:
     """Print a consistently styled error message to stderr."""
-    error_console.print(f"[bold red]Error:[/bold red] {message}")
+    error_console.print("[bold red]Error:[/bold red]", end=" ")
+    error_console.print(message, markup=False, soft_wrap=True)
 
 
 def console_width() -> int:
@@ -32,6 +33,7 @@ def console_width() -> int:
 
 
 STATUS_STYLES = {
+    "backlog": "dim",
     "open": "green",
     "in_progress": "yellow",
     "in_review": "magenta",

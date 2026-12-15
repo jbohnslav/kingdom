@@ -207,7 +207,7 @@ class TestTicketLog:
         assert result.exit_code == 0, result.output
         help_text = unstyle(result.output)
         assert "add-note" not in help_text
-        assert "│ move " in help_text
+        assert "│ move " not in help_text
         assert "Append a worklog entry to a ticket." in help_text
 
     def test_log_help_routes_command_rich_messages_to_stdin(self) -> None:

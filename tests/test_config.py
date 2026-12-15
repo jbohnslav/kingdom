@@ -37,29 +37,16 @@ class TestDefaultConfig:
         assert cfg.council.chat.mode == "natural"
         assert cfg.council.chat.auto_rounds == 1
 
-    def test_peasant_defaults(self) -> None:
-        cfg = default_config()
-        assert cfg.peasant.agent == "claude"
-        assert cfg.peasant.max_iterations == 50
-
-    def test_lord_defaults(self) -> None:
-        cfg = default_config()
-        assert cfg.lord.agent == "claude"
-        assert cfg.lord.max_cycles == 200
-
     def test_prompts_empty(self) -> None:
         cfg = default_config()
         assert cfg.prompts.council == ""
-        assert cfg.prompts.design == ""
         assert cfg.prompts.review == ""
-        assert cfg.prompts.peasant == ""
 
 
 class TestValidateConfig:
     def test_empty_dict_returns_defaults(self) -> None:
         cfg = validate_config({})
         assert set(cfg.agents) == {"claude", "codex"}
-        assert cfg.peasant.agent == "claude"
 
     def test_custom_agents(self) -> None:
         data = {
@@ -91,14 +78,13 @@ class TestValidateConfig:
         }
         cfg = validate_config(data)
         assert cfg.agents["claude"].prompts["council"] == "Be analytical."
-        assert cfg.agents["claude"].prompts["peasant"] == "Follow instructions exactly."
+        assert cfg.agents["claude"].prompts == {"council": "Be analytical."}
 
     def test_global_prompts(self) -> None:
         data = {"prompts": {"council": "No implementation.", "review": "Check for regressions."}}
         cfg = validate_config(data)
         assert cfg.prompts.council == "No implementation."
         assert cfg.prompts.review == "Check for regressions."
-        assert cfg.prompts.design == ""
 
     def test_council_members(self) -> None:
         data = {"council": {"members": ["claude", "codex"], "timeout": 300}}
@@ -168,33 +154,6 @@ class TestValidateConfig:
         cfg = validate_config({})
         assert set(cfg.council.members) == {"claude", "codex"}
 
-    def test_peasant_config(self) -> None:
-        data = {"peasant": {"agent": "codex", "max_iterations": 100}}
-        cfg = validate_config(data)
-        assert cfg.peasant.agent == "codex"
-        assert cfg.peasant.max_iterations == 100
-
-    def test_lord_config(self) -> None:
-        data = {"lord": {"agent": "codex", "max_cycles": 500}}
-        cfg = validate_config(data)
-        assert cfg.lord.agent == "codex"
-        assert cfg.lord.max_cycles == 500
-
-    def test_lord_agent_falls_back_to_peasant_agent(self) -> None:
-        data = {"peasant": {"agent": "codex"}}
-        cfg = validate_config(data)
-        assert cfg.lord.agent == "codex"
-
-    def test_lord_agent_falls_back_to_default_peasant_agent(self) -> None:
-        cfg = validate_config({})
-        assert cfg.lord.agent == "claude"
-
-    def test_lord_agent_overrides_peasant_agent(self) -> None:
-        data = {"peasant": {"agent": "codex"}, "lord": {"agent": "claude"}}
-        cfg = validate_config(data)
-        assert cfg.lord.agent == "claude"
-        assert cfg.peasant.agent == "codex"
-
     def test_full_config(self) -> None:
         data = {
             "agents": {
@@ -227,10 +186,6 @@ class TestValidateConfigErrors:
     def test_unknown_council_key(self) -> None:
         with pytest.raises(ValueError, match="Unknown keys in council"):
             validate_config({"council": {"timout": 300}})
-
-    def test_unknown_peasant_key(self) -> None:
-        with pytest.raises(ValueError, match="Unknown keys in peasant"):
-            validate_config({"peasant": {"agnet": "claude"}})
 
     def test_missing_backend(self) -> None:
         with pytest.raises(ValueError, match="missing required field 'backend'"):
@@ -267,34 +222,6 @@ class TestValidateConfigErrors:
     def test_council_review_member_undefined_agent(self) -> None:
         with pytest.raises(ValueError, match=r"review_members references undefined agent 'ghost'"):
             validate_config({"council": {"review_members": ["ghost"]}})
-
-    def test_peasant_agent_undefined(self) -> None:
-        with pytest.raises(ValueError, match=r"undefined agent 'ghost'.*Defined agents"):
-            validate_config({"peasant": {"agent": "ghost"}})
-
-    def test_lord_agent_undefined(self) -> None:
-        with pytest.raises(ValueError, match=r"lord\.agent references undefined agent 'ghost'"):
-            validate_config({"lord": {"agent": "ghost"}})
-
-    def test_unknown_lord_key(self) -> None:
-        with pytest.raises(ValueError, match="Unknown keys in lord"):
-            validate_config({"lord": {"timeout": 300}})
-
-    def test_bad_lord_agent_type(self) -> None:
-        with pytest.raises(ValueError, match=r"lord\.agent must be a string"):
-            validate_config({"lord": {"agent": 123}})
-
-    def test_bad_lord_max_cycles_type(self) -> None:
-        with pytest.raises(ValueError, match=r"lord\.max_cycles must be an integer"):
-            validate_config({"lord": {"max_cycles": "many"}})
-
-    def test_lord_max_cycles_must_be_positive(self) -> None:
-        with pytest.raises(ValueError, match="must be positive"):
-            validate_config({"lord": {"max_cycles": 0}})
-
-    def test_bad_lord_type(self) -> None:
-        with pytest.raises(ValueError, match="lord must be an object"):
-            validate_config({"lord": "string"})
 
     def test_bad_council_timeout_type(self) -> None:
         with pytest.raises(ValueError, match="must be an integer"):
@@ -413,10 +340,6 @@ class TestValidateConfigErrors:
         with pytest.raises(ValueError, match=r"council\.chat\.auto_rounds must be non-negative"):
             validate_config({"council": {"chat": {"auto_rounds": -1}}})
 
-    def test_peasant_max_iterations_must_be_positive(self) -> None:
-        with pytest.raises(ValueError, match="must be positive"):
-            validate_config({"peasant": {"max_iterations": 0}})
-
     def test_effort_valid_on_claude(self) -> None:
         for effort in ("low", "medium", "high", "xhigh", "max"):
             cfg = validate_config({"agents": {"claude": {"backend": "claude_code", "effort": effort}}})
@@ -500,7 +423,7 @@ class TestLoadConfig:
             return_value=subprocess.CompletedProcess(
                 ["git", "worktree", "list", "--porcelain"],
                 0,
-                stdout=worktrees,
+                stdout=worktrees.replace("\n", "\0"),
                 stderr="",
             ),
         ):
@@ -532,7 +455,7 @@ class TestLoadConfig:
         )
         with (
             patch("kingdom.state.subprocess.run", return_value=unavailable),
-            pytest.raises(ValueError, match="repository-owner config"),
+            pytest.raises(ValueError, match="main Git checkout"),
         ):
             load_config(linked)
 
@@ -559,7 +482,7 @@ class TestLoadConfig:
                 return_value=subprocess.CompletedProcess(
                     ["git", "worktree", "list", "--porcelain"],
                     0,
-                    stdout=worktrees,
+                    stdout=worktrees.replace("\n", "\0"),
                     stderr="",
                 ),
             ),
@@ -609,3 +532,16 @@ class TestLoadConfig:
         (kd / "config.json").write_text(json.dumps(data))
         with pytest.raises(ValueError, match=r"council\.timeout must be an integer"):
             load_config(tmp_path)
+
+
+def test_retired_settings_are_ignored() -> None:
+    cfg = validate_config(
+        {
+            "lord": {"agent": "missing"},
+            "peasant": 42,
+            "prompts": {"design": True, "peasant": 0, "review": "Review carefully."},
+            "agents": {"codex": {"backend": "codex", "prompts": {"design": [], "peasant": True}}},
+        }
+    )
+    assert cfg.prompts.review == "Review carefully."
+    assert not cfg.agents["codex"].prompts

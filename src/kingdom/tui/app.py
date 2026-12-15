@@ -173,53 +173,11 @@ def format_timestamp(ts: datetime) -> str:
     return local_ts.strftime("%a %H:%M")
 
 
-def build_branch_context(base: Path, branch: str) -> str:
-    """Build a context block with the current branch name and ticket summary.
+def build_project_context(base: Path) -> str:
+    """Share the project overview with interactive Council."""
+    from kingdom.overview import project_overview, render_overview
 
-    Returns a string like::
-
-        [Branch context]
-        Branch: feature/my-feature
-        Tickets:
-          e0eb  in_progress  P2  kd chat: inject branch context
-          a1b2  open         P1  Fix parsing bug
-        Contexts (concurrent agent sessions):
-          codex:abc123  codex/agent  e0eb
-
-    Returns an empty string if no branch info is available.
-    """
-    from kingdom.state import branch_root, compact_context_id, list_execution_contexts
-    from kingdom.ticket import list_tickets
-
-    lines = ["[Branch context]", f"Branch: {branch}"]
-
-    tickets_dir = branch_root(base, branch) / "tickets"
-    tickets = [t for t in list_tickets(tickets_dir) if t.status != "closed"]
-    if tickets:
-        lines.append("Tickets:")
-        for t in tickets:
-            status = t.status.replace("_", " ")
-            lines.append(f"  {t.id}  {status:12s}  P{t.priority}  {t.title}")
-
-    contexts = [context for context in list_execution_contexts(base, feature=branch) if context.get("ticket_id")]
-    if contexts:
-        lines.append("Contexts (concurrent agent sessions):")
-        for context in contexts:
-            states = []
-            if context["stale"]:
-                states.append("stale")
-            if not context["active"]:
-                states.append("completed")
-            state = f" ({', '.join(states)})" if states else ""
-            agent_type = f"/{context['agent_type']}" if context.get("agent_type") else ""
-            parent = context.get("parent_agent_id")
-            parent_label = f" child-of:{compact_context_id(parent)}" if isinstance(parent, str) else ""
-            lines.append(
-                f"  {compact_context_id(context['context_id'])}  "
-                f"{context['host']}/{context['role']}{agent_type}{state}{parent_label}  {context['ticket_id']}"
-            )
-
-    return "\n".join(lines) + "\n\n"
+    return "[Project context]\n" + render_overview(project_overview(base)) + "\n\n"
 
 
 class MessageLog(VerticalScroll):
@@ -521,10 +479,10 @@ class ChatApp(App):
         # load_sessions, no base/branch on members (prevents PID writes to
         # shared session files).  Context comes from thread history injection.
         self.council = Council.create(base=self.base)
-        branch_context = build_branch_context(self.base, self.branch)
+        project_context = build_project_context(self.base)
         preamble_template = WRITABLE_CHAT_PREAMBLE if self.writable else CHAT_PREAMBLE
         for member in self.council.members:
-            member.preamble = preamble_template.format(name=member.name) + branch_context
+            member.preamble = preamble_template.format(name=member.name) + project_context
             if self.writable:
                 member.writable = True
 
@@ -1356,17 +1314,17 @@ class ChatApp(App):
         """Toggle writable mode for all council members."""
         self.writable = not self.writable
         if self.council:
-            branch_context = build_branch_context(self.base, self.branch)
+            project_context = build_project_context(self.base)
             preamble_template = WRITABLE_CHAT_PREAMBLE if self.writable else CHAT_PREAMBLE
             for member in self.council.members:
                 member.writable = self.writable
-                member.preamble = preamble_template.format(name=member.name) + branch_context
+                member.preamble = preamble_template.format(name=member.name) + project_context
         label = "ON — members can edit files and run commands" if self.writable else "OFF — advisory only"
         self.show_system_message(f"Writable mode: {label}")
 
     def cmd_status(self) -> None:
-        """Show the branch's tickets and execution-context assignments."""
-        self.show_system_message(build_branch_context(self.base, self.branch).rstrip())
+        """Show active projects and agent sessions."""
+        self.show_system_message(build_project_context(self.base).rstrip())
 
     def cmd_help(self) -> None:
         """Show available commands."""
@@ -1375,7 +1333,7 @@ class ChatApp(App):
             "/unmute <member> — re-include member in queries\n"
             "/copy [member]   — copy last agent response to clipboard\n"
             "/writable        — toggle writable mode (file edits, commands)\n"
-            "/status          — show branch tickets and concurrent agent contexts\n"
+            "/status          — show active projects and agent sessions\n"
             "/mute            — show currently muted members\n"
             "/help            — show this help\n"
             "/quit or /exit   — quit kd council chat\n"

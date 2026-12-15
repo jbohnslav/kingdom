@@ -8,16 +8,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli.council import council_app
 from kingdom.session import get_current_thread, set_current_thread
-from kingdom.state import ensure_branch_layout
 from kingdom.thread import create_thread
 
 runner = CliRunner()
 
-BRANCH = "feature/test-chat"
+BRANCH = ""
 
 
 class TestChatCommand:
@@ -29,7 +29,6 @@ class TestChatCommand:
     def test_nonexistent_thread(self, project: Path) -> None:
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
         ):
             result = runner.invoke(council_app, ["chat", "nonexistent"])
         assert result.exit_code == 1
@@ -39,7 +38,6 @@ class TestChatCommand:
         """Bare `chat` always creates a new thread and launches the TUI."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -58,7 +56,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -75,7 +72,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat", "council-abc1"])
@@ -90,7 +86,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat", "council-test"])
@@ -102,7 +97,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp") as mock_chat_app,
         ):
             result = runner.invoke(council_app, ["chat", "council-debug", "--debug"])
@@ -124,7 +118,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -141,7 +134,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
         ):
             result = runner.invoke(council_app, ["chat", "council-xyz1"])
@@ -154,7 +146,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat", "council-ab"])
@@ -168,7 +159,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
         ):
             result = runner.invoke(council_app, ["chat", "council-aa"])
         assert result.exit_code == 1
@@ -181,7 +171,6 @@ class TestChatCommand:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
         ):
             result = runner.invoke(council_app, ["chat", "council-nope"])
         assert result.exit_code == 1
@@ -824,7 +813,7 @@ class TestPhase1SmokeTest:
 
         tid = "council-smoke"
         create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        tdir = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid
+        tdir = project / ".kd" / "threads" / tid
 
         # Simulate king message + member responses
         add_msg(project, BRANCH, tid, from_="king", to="all", body="What do you think?")
@@ -877,7 +866,6 @@ class TestPhase1SmokeTest:
         """kd council chat --new creates thread and would launch TUI."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -891,7 +879,6 @@ class TestPhase1SmokeTest:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -907,7 +894,6 @@ class TestPhase1SmokeTest:
         """--color auto enables ansi_color when tmux -CC is detected."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
             patch("kingdom.tui.terminal.in_tmux_control_mode", return_value=True),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
@@ -921,7 +907,6 @@ class TestPhase1SmokeTest:
         """--color auto (default) uses normal colors when not in tmux -CC."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
             patch("kingdom.tui.terminal.in_tmux_control_mode", return_value=False),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
@@ -934,7 +919,6 @@ class TestPhase1SmokeTest:
         """--color ansi forces ansi_color regardless of environment."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
         ):
@@ -952,7 +936,6 @@ class TestPhase1SmokeTest:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run", side_effect=check_no_color),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
         ):
@@ -980,7 +963,6 @@ class TestPhase1SmokeTest:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run", side_effect=run_side_effect),
             patch("kingdom.tui.terminal.in_tmux_control_mode", return_value=False),
         ):
@@ -997,7 +979,6 @@ class TestPhase1SmokeTest:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run", side_effect=crash),
         ):
             result = runner.invoke(council_app, ["chat", "--color", "truecolor"])
@@ -1041,7 +1022,7 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         # Response must be persisted as a thread message
@@ -1067,7 +1048,7 @@ class TestRunQuery:
         app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
         list(app_instance.compose())
 
-        tdir = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid
+        tdir = project / ".kd" / "threads" / tid
         stream_path = tdir / ".stream-claude.jsonl"
         stream_path.write_text('{"type":"test"}\n', encoding="utf-8")
 
@@ -1096,7 +1077,7 @@ class TestRunQuery:
         app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid, debug_streams=True)
         list(app_instance.compose())
 
-        tdir = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid
+        tdir = project / ".kd" / "threads" / tid
         stream_path = tdir / ".stream-claude.jsonl"
         stream_content = '{"type":"response.output_text.delta","delta":"hello"}\n'
         stream_path.write_text(stream_content, encoding="utf-8")
@@ -1139,7 +1120,7 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         messages = list_messages(project, BRANCH, tid)
@@ -1168,7 +1149,7 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         messages = list_messages(project, BRANCH, tid)
@@ -1200,7 +1181,7 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         messages = list_messages(project, BRANCH, tid)
@@ -1237,7 +1218,7 @@ class TestRunQuery:
                 captured_prompt["value"] = prompt
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         prompt = captured_prompt["value"]
@@ -1469,7 +1450,7 @@ class TestEscapeInterrupt:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         messages = list_messages(project, BRANCH, tid)
@@ -1498,7 +1479,7 @@ class TestEscapeInterrupt:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         messages = list_messages(project, BRANCH, tid)
@@ -2170,7 +2151,9 @@ class TestMentionBumpAutoTurns:
 
     @pytest.fixture()
     def project(self, tmp_path: Path) -> Path:
-        from kingdom.state import ensure_base_layout, set_current_run
+        from legacy import set_current_run
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         ensure_branch_layout(tmp_path, BRANCH)
@@ -2605,20 +2588,20 @@ class TestToggleThinking:
         assert "ctrl+t" in keys
 
 
-class TestBuildBranchContext:
+class TestBuildProjectContext:
     """Test branch context injection into chat system prompt."""
 
     def test_returns_branch_name(self, project: Path) -> None:
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
-        ctx = build_branch_context(project, BRANCH)
-        assert "[Branch context]" in ctx
-        assert f"Branch: {BRANCH}" in ctx
+        ctx = build_project_context(project)
+        assert "[Project context]" in ctx
+        assert "[Project context]" in ctx
 
     def test_includes_tickets(self, project: Path) -> None:
         from kingdom.state import branch_root
         from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
         tickets_dir = branch_root(project, BRANCH) / "tickets"
         tickets_dir.mkdir(parents=True, exist_ok=True)
@@ -2631,83 +2614,60 @@ class TestBuildBranchContext:
             tickets_dir / "cd34.md",
         )
 
-        ctx = build_branch_context(project, BRANCH)
-        assert "Tickets:" in ctx
-        assert "ab12" in ctx
-        assert "First ticket" in ctx
+        ctx = build_project_context(project)
+        assert "1 active project" in ctx
+        assert "ab12" not in ctx
+        assert "First ticket" not in ctx
         assert "cd34" in ctx
         assert "Second ticket" in ctx
         assert "in progress" in ctx  # underscores replaced with spaces
 
     def test_no_tickets_omits_tickets_section(self, project: Path) -> None:
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
-        ctx = build_branch_context(project, BRANCH)
-        assert "[Branch context]" in ctx
-        assert f"Branch: {BRANCH}" in ctx
+        ctx = build_project_context(project)
+        assert "[Project context]" in ctx
+        assert "[Project context]" in ctx
         assert "Tickets:" not in ctx
 
-    def test_preamble_includes_branch_context(self, project: Path) -> None:
+    def test_preamble_includes_project_context(self, project: Path) -> None:
         """on_mount should inject branch context into each member's preamble."""
         from kingdom.council.council import Council
         from kingdom.state import branch_root
         from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import CHAT_PREAMBLE, build_branch_context
+        from kingdom.tui.app import CHAT_PREAMBLE, build_project_context
 
         # Create a ticket so context has something to show
         tickets_dir = branch_root(project, BRANCH) / "tickets"
         tickets_dir.mkdir(parents=True, exist_ok=True)
         write_ticket(
-            Ticket(id="ef56", status="open", title="Test ticket", priority=2),
+            Ticket(id="ef56", status="in_progress", title="Test ticket", priority=2),
             tickets_dir / "ef56.md",
         )
 
         # Simulate what on_mount does
         council = Council.create(base=project)
-        branch_context = build_branch_context(project, BRANCH)
+        project_context = build_project_context(project)
         for member in council.members:
-            member.preamble = CHAT_PREAMBLE.format(name=member.name) + branch_context
+            member.preamble = CHAT_PREAMBLE.format(name=member.name) + project_context
 
         for member in council.members:
             assert "participating in a group discussion" in member.preamble
-            assert f"Branch: {BRANCH}" in member.preamble
+            assert "[Project context]" in member.preamble
             assert "ef56" in member.preamble
             assert "Test ticket" in member.preamble
 
     def test_context_ends_with_double_newline(self, project: Path) -> None:
         """Context block should end with double newline for clean separation."""
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
-        ctx = build_branch_context(project, BRANCH)
+        ctx = build_project_context(project)
         assert ctx.endswith("\n\n")
-
-    def test_ticket_priority_ordering(self, project: Path) -> None:
-        """Tickets should be listed in priority order (P1 first)."""
-        from kingdom.state import branch_root
-        from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import build_branch_context
-
-        tickets_dir = branch_root(project, BRANCH) / "tickets"
-        tickets_dir.mkdir(parents=True, exist_ok=True)
-        write_ticket(
-            Ticket(id="lo01", status="open", title="Low priority", priority=3),
-            tickets_dir / "lo01.md",
-        )
-        write_ticket(
-            Ticket(id="hi01", status="open", title="High priority", priority=1),
-            tickets_dir / "hi01.md",
-        )
-
-        ctx = build_branch_context(project, BRANCH)
-        # P1 should appear before P3
-        hi_pos = ctx.index("hi01")
-        lo_pos = ctx.index("lo01")
-        assert hi_pos < lo_pos
 
     def test_includes_execution_context_assignments(self, project: Path) -> None:
         from kingdom.state import branch_root, record_execution_ticket_context, resolve_execution_context
         from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
         tickets_dir = branch_root(project, BRANCH) / "tickets"
         tickets_dir.mkdir(parents=True, exist_ok=True)
@@ -2720,12 +2680,11 @@ class TestBuildBranchContext:
             tickets_dir / "sess.md",
         )
 
-        branch_context = build_branch_context(project, BRANCH)
+        project_context = build_project_context(project)
 
-        assert "Contexts (concurrent agent sessions):" in branch_context
-        assert "codex" in branch_context
-        assert "agent" in branch_context
-        assert "sess" in branch_context
+        assert "1 active project" in project_context
+        assert "codex" in project_context
+        assert "sess" in project_context
 
 
 class TestStatusSlashCommand:
@@ -2754,8 +2713,8 @@ class TestStatusSlashCommand:
         app_instance.handle_slash_command("/status")
 
         message = app_instance.show_system_message.call_args[0][0]
-        assert f"Branch: {BRANCH}" in message
-        assert "Contexts (concurrent agent sessions):" in message
+        assert "[Project context]" in message
+        assert "1 active project" in message
         assert "work" in message
 
 

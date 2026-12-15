@@ -229,7 +229,7 @@ class CouncilMember:
             self.process = process
 
             # Write PID to AgentState for external monitoring
-            if self.base and self.branch:
+            if self.base and self.branch is not None:
                 from kingdom.session import update_agent_state
 
                 update_agent_state(self.base, self.branch, self.name, pid=process.pid)

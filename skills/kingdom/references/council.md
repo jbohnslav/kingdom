@@ -1,6 +1,6 @@
 # Council Patterns and Usage
 
-The council is a group of AI models (typically claude, cursor, codex) that provide independent perspectives on design questions. Each member responds in parallel without seeing the others' answers. The council advises and reviews; it does not own implementation or replace the ticket's owning session.
+The council is a group of AI models (typically claude, cursor, codex) that provide independent perspectives on design questions. Each member responds in parallel without seeing the others' answers. The council advises and reviews. The Hand integrates its findings.
 
 ## When to Consult the Council
 
@@ -8,7 +8,7 @@ The council is a group of AI models (typically claude, cursor, codex) that provi
 - Architectural decisions with multiple valid approaches
 - Technology or library selection with trade-offs
 - Design patterns where the right choice depends on context
-- Reviewing code changes or design docs for blind spots
+- Reviewing code changes or ticket specs for blind spots
 - When the King is uncertain and wants diverse perspectives
 
 **Skip the council for:**
@@ -37,7 +37,7 @@ kd council ask --async --no-watch "Fire and forget"
 
 ## Threads
 
-Council conversations are stored in `.kd/branches/<branch>/threads/<thread-id>/`. Each message is a numbered markdown file (`0001-king.md`, `0002-claude.md`, etc.).
+Council conversations are stored in `.kd/threads/<thread-id>/`. Each message is a numbered markdown file (`0001-king.md`, `0002-claude.md`, etc.).
 
 Every `kd council ask` creates a new thread by default. Use `--continue` / `-c` to append to the current thread for multi-round discussions on the same topic.
 
@@ -57,9 +57,12 @@ direction, and affected acceptance criteria or follow-up work. Do not leave the
 decision only in a council thread or paste raw responses into chat and wait for
 the King to synthesize them.
 
-Peasant execution uses council review by default. Treat that review as strong
-independent evidence, then perform the owning session's integration check before
-accepting or rejecting the peasant.
+## Review
+
+Run `kd council review --base main --ticket <id>` from the checkout
+containing the changes. Omit `--ticket` to use this Hand's current ticket.
+An unbound review uses the diff alone. Stage new files you want reviewed.
+Check the findings and record important decisions in the ticket.
 
 ## Async and Streaming
 
@@ -71,7 +74,7 @@ Long queries can take several minutes per member. When using `--async`:
 
 ## Sessions
 
-Council members maintain session state across queries on the same branch. To clear sessions and start fresh:
+Council members maintain session state across queries. To clear sessions and start fresh:
 
 ```bash
 kd council reset

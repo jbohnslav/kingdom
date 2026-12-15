@@ -22,12 +22,10 @@ Example ticket file format:
 
 from __future__ import annotations
 
-import contextlib
-import hashlib
 import json
 import os
 import re
-import shutil
+import secrets
 import threading
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, fields
@@ -37,7 +35,8 @@ from pathlib import Path
 from kingdom.parsing import parse_frontmatter, parse_iso_datetime, serialize_frontmatter
 from kingdom.state import flock
 
-STATUSES = {"open", "in_progress", "in_review", "closed"}
+ACTIVE_STATUSES = {"in_progress", "in_review", "blocked"}
+STATUSES = {"backlog", "open", "closed", *ACTIVE_STATUSES}
 TICKET_TYPES = {"task", "bug", "feature", "epic"}
 # Terminal outcomes written by ``kd tk close --resolution``.
 TICKET_RESOLUTIONS = ("completed", "wont-do", "duplicate", "superseded", "invalid")
@@ -48,7 +47,7 @@ class Ticket:
     """A ticket with YAML frontmatter metadata and markdown body."""
 
     id: str
-    status: str  # open, in_progress, in_review, closed
+    status: str  # backlog, open, in_progress, in_review, closed
     deps: list[str] = field(default_factory=list)
     links: list[str] = field(default_factory=list)
     created: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -68,6 +67,7 @@ class Ticket:
     external_ref: str | None = None
     duplicate_of: str | None = None
     superseded_by: str | None = None
+    extra: dict[str, str] = field(default_factory=dict)
     source_content: str | None = field(default=None, init=False, repr=False, compare=False)
     source_path: Path | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -100,20 +100,14 @@ def safe_clamp_priority(value: int | str | None) -> int:
         return 2
 
 
-def generate_ticket_id(tickets_dir: Path | None = None) -> str:
-    """Generate a unique 4-character hex ticket ID."""
-    max_attempts = 100
-
-    for _ in range(max_attempts):
-        entropy = f"{os.getpid()}{datetime.now().timestamp()}{os.urandom(4).hex()}"
-        ticket_id = hashlib.sha256(entropy.encode()).hexdigest()[:4]
-
-        if tickets_dir is not None and ((tickets_dir / f"{ticket_id}.md").exists()):
-            continue
-
-        return ticket_id
-
-    raise RuntimeError(f"Failed to generate unique ticket ID after {max_attempts} attempts")
+def generate_ticket_id(base: Path | None = None) -> str:
+    """Allocate a seven-digit hexadecimal ID across new and historical files."""
+    used = {path.stem.lower() for _, path in ticket_paths(base)} if base else set()
+    for _ in range(100):
+        ticket_id = secrets.token_hex(4)[:7]
+        if ticket_id not in used:
+            return ticket_id
+    raise RuntimeError("Failed to generate a unique ticket ID after 100 attempts")
 
 
 def coerce_to_str_list(value: str | int | list[str] | None) -> list[str]:
@@ -195,6 +189,14 @@ def parse_ticket(content: str) -> Ticket:
         duplicate_of=(str(frontmatter_dict.get("duplicate-of")) if frontmatter_dict.get("duplicate-of") else None),
         superseded_by=(str(frontmatter_dict.get("superseded-by")) if frontmatter_dict.get("superseded-by") else None),
     )
+    known = {
+        f.name.replace("_", "-") if f.name in {"duplicate_of", "superseded_by", "external_ref"} else f.name
+        for f in fields(Ticket)
+    }
+    for line in content.split("---", 2)[1].splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.strip() not in known:
+            ticket.extra[key.strip()] = value.strip()
     ticket.source_content = content
     return ticket
 
@@ -222,6 +224,7 @@ def serialize_ticket(ticket: Ticket) -> str:
             ("tags", ticket.tags or None),
             ("duplicate-of", ticket.duplicate_of),
             ("superseded-by", ticket.superseded_by),
+            *ticket.extra.items(),
         ]
     )
 
@@ -240,21 +243,18 @@ def read_ticket(path: Path) -> Ticket:
     content = path.read_text(encoding="utf-8")
     ticket = parse_ticket(content)
     ticket.source_path = path.resolve()
+    # Older backlog files used open for ideas. Only an explicit pull/reopen selects them.
+    if (
+        path.parent.parts[-3:] == (".kd", "backlog", "tickets")
+        and ticket.status == "open"
+        and "selected" not in ticket.extra
+    ):
+        ticket.status = "backlog"
     return ticket
 
 
 def ticket_lock_path(path: Path) -> Path:
     return path.parent / f".{path.name}.lock"
-
-
-@contextlib.contextmanager
-def ticket_locks(paths: Iterable[Path]) -> Iterator[None]:
-    """Lock ticket paths in stable order so multi-path mutations cannot deadlock."""
-    lock_paths = sorted({ticket_lock_path(path).resolve() for path in paths}, key=str)
-    with contextlib.ExitStack() as stack:
-        for lock_path in lock_paths:
-            stack.enter_context(flock(lock_path))
-        yield
 
 
 def split_markdown_body(body: str) -> tuple[str, list[tuple[str, int]], dict[tuple[str, int], str]]:
@@ -364,6 +364,8 @@ def update_ticket_snapshot(ticket: Ticket, written: Ticket, path: Path, content:
 def write_ticket(ticket: Ticket, path: Path) -> None:
     with flock(ticket_lock_path(path)):
         written = merge_ticket_update(ticket, path)
+        if path.parent.parts[-3:] == (".kd", "backlog", "tickets") and written.status == "open" and path.exists():
+            written.extra["selected"] = "true"
         content = serialize_ticket(written)
         atomic_write_ticket_content(path, content)
         update_ticket_snapshot(ticket, written, path, content)
@@ -398,57 +400,34 @@ def list_tickets(directory: Path) -> list[Ticket]:
     return tickets
 
 
-def collect_all_tickets(base: Path, *, include_archive: bool = False) -> list[Ticket]:
-    """Collect all tickets across branches, backlog, and optionally archive.
-
-    Searches branches/*/tickets/ and backlog/tickets/.
-    With include_archive=True, also searches archive/*/tickets/.
-    """
-    from kingdom.state import archive_root, backlog_root, branch_root, branches_root, resolve_current_run
-
-    all_tickets: list[Ticket] = []
-
-    branches_dir = branches_root(base)
-    if branches_dir.exists():
-        current_branch_dir: Path | None = None
-        with contextlib.suppress(RuntimeError, ValueError, OSError):
-            current_branch_dir = branch_root(base, resolve_current_run(base))
-        branch_dirs = sorted(
-            (path for path in branches_dir.iterdir() if path.is_dir()),
-            key=lambda path: (path != current_branch_dir, path.name),
-        )
-        for branch_dir in branch_dirs:
-            tickets_dir = branch_dir / "tickets"
-            if tickets_dir.exists():
-                all_tickets.extend(list_tickets(tickets_dir))
-
-    backlog_tickets = backlog_root(base) / "tickets"
-    if backlog_tickets.exists():
-        all_tickets.extend(list_tickets(backlog_tickets))
-
+def ticket_paths(base: Path, *, include_archive: bool = True) -> Iterator[tuple[str, Path]]:
+    """One inventory, including legacy directories in the main checkout only."""
+    root = base / ".kd"
+    for path in sorted((root / "tickets").glob("*.md")):
+        yield "project", path
+    for path in sorted((root / "branches").glob("*/tickets/*.md")):
+        yield f"branch:{path.parent.parent.name}", path
+    for path in sorted((root / "backlog/tickets").glob("*.md")):
+        yield "backlog", path
     if include_archive:
-        archive_dir = archive_root(base)
-        if archive_dir.exists():
-            for archive_item in archive_dir.iterdir():
-                if archive_item.is_dir():
-                    tickets_dir = archive_item / "tickets"
-                    if tickets_dir.exists():
-                        all_tickets.extend(list_tickets(tickets_dir))
+        for path in sorted((root / "archive").glob("*/tickets/*.md")):
+            yield f"archive:{path.parent.parent.name}", path
 
-    # Deduplicate by ID — branches are collected first, so they win
-    seen: set[str] = set()
-    deduped: list[Ticket] = []
-    for t in all_tickets:
-        if t.id not in seen:
-            seen.add(t.id)
-            deduped.append(t)
-    return deduped
+
+def collect_all_tickets(base: Path, *, include_archive: bool = False) -> list[Ticket]:
+    return [ticket for _, ticket in collect_tickets_by_location(base, include_archive=include_archive)]
+
+
+def ticket_statuses(tickets: Iterable[Ticket]) -> dict[str, str]:
+    """Ambiguous legacy references cannot satisfy a dependency."""
+    result = {}
+    for ticket in tickets:
+        result[ticket.id] = "ambiguous" if ticket.id in result else ticket.status
+    return result
 
 
 def collect_ticket_statuses(base: Path) -> dict[str, str]:
-    """Return dependency statuses from every branch, backlog, and archived workspace."""
-    tickets = collect_all_tickets(base, include_archive=True)
-    return {ticket.id: ticket.status for ticket in tickets}
+    return ticket_statuses(collect_all_tickets(base, include_archive=True))
 
 
 def resolve_ticket_dependencies(
@@ -520,76 +499,39 @@ class AmbiguousTicketMatch(Exception):
         super().__init__(f"ID '{partial_id}' matches multiple tickets:\n{candidates}")
 
 
-def find_ticket(base: Path, partial_id: str, branch: str | None = None) -> TicketMatch | None:
-    """Find a ticket by full ID or prefix across branch/backlog/archive locations."""
-    from kingdom.state import archive_root, backlog_root, branch_root, branches_root
-
-    search_id = partial_id.lower()
-
-    matches: list[TicketMatch] = []
-    search_dirs: list[tuple[Path, str]] = []
-
-    if branch:
-        scoped = branch_root(base, branch) / "tickets"
-        if scoped.exists():
-            search_dirs.append((scoped, f"branch:{branch}"))
-    else:
-        branches_dir = branches_root(base)
-        if branches_dir.exists():
-            for branch_dir in sorted(branches_dir.iterdir()):
-                if branch_dir.is_dir():
-                    tickets_dir = branch_dir / "tickets"
-                    if tickets_dir.exists():
-                        search_dirs.append((tickets_dir, f"branch:{branch_dir.name}"))
-
-    backlog_tickets = backlog_root(base) / "tickets"
-    if backlog_tickets.exists():
-        search_dirs.append((backlog_tickets, "backlog"))
-
-    archive_dir = archive_root(base)
-    if archive_dir.exists():
-        for archive_item in sorted(archive_dir.iterdir()):
-            if archive_item.is_dir():
-                tickets_dir = archive_item / "tickets"
-                if tickets_dir.exists():
-                    search_dirs.append((tickets_dir, f"archive:{archive_item.name}"))
-
-    for search_dir, location in search_dirs:
-        for ticket_file in sorted(search_dir.glob("*.md")):
-            file_id = ticket_file.stem.lower()
-            if file_id.startswith(search_id):
-                try:
-                    ticket = read_ticket(ticket_file)
-                    matches.append(TicketMatch(ticket, ticket_file, location))
-                except (ValueError, FileNotFoundError):
-                    continue
-
-    if not matches:
+def find_ticket(base: Path, partial_id: str) -> TicketMatch | None:
+    """Prefer an exact ID, otherwise require a unique prefix."""
+    query = partial_id.lower()
+    if not query:
         return None
-
+    candidates = [(loc, path) for loc, path in ticket_paths(base) if path.stem.lower().startswith(query)]
+    exact = [(loc, path) for loc, path in candidates if path.stem.lower() == query]
+    matches = [TicketMatch(read_ticket(path), path, loc) for loc, path in exact or candidates]
     if len(matches) > 1:
         raise AmbiguousTicketMatch(partial_id, matches)
+    return matches[0] if matches else None
 
-    return matches[0]
+
+def bound_ticket_path(base: Path, binding: dict) -> tuple[str, Path] | None:
+    """Resolve a stored ID exactly, including its location when one was recorded."""
+    tid = binding.get("ticket_id")
+    location = binding.get("location")
+    if not isinstance(tid, str) or not tid:
+        return None
+    paths = [(loc, path) for loc, path in ticket_paths(base) if path.stem == tid and (not location or loc == location)]
+    return paths[0] if len(paths) == 1 else None
 
 
-def move_ticket(ticket_path: Path, dest_dir: Path) -> Path:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    new_path = dest_dir / ticket_path.name
-    with ticket_locks([ticket_path, new_path]):
-        if not ticket_path.exists():
-            raise FileNotFoundError(f"Ticket file not found: {ticket_path}")
-        if new_path.exists():
-            raise FileExistsError(f"Destination already exists: {new_path}")
-        try:
-            ticket_path.rename(new_path)
-        except OSError:
-            # Cross-filesystem rename; fall back to copy-then-delete
-            shutil.copy2(str(ticket_path), str(new_path))
-            ticket_path.unlink()
-        # Remove while held; flock reopens the current inode for old waiters.
-        ticket_lock_path(ticket_path).unlink(missing_ok=True)
-    return new_path
+def bound_ticket(base: Path, binding: dict | None) -> TicketMatch | None:
+    """Never substitute a different ticket for a missing or inactive focus."""
+    result = bound_ticket_path(base, binding) if binding else None
+    if not result:
+        return None
+    loc, path = result
+    ticket = read_ticket(path)
+    if ticket.id != path.stem or ticket.status not in ACTIVE_STATUSES:
+        return None
+    return TicketMatch(ticket, path, loc)
 
 
 def delete_ticket(ticket_path: Path) -> None:
@@ -791,90 +733,12 @@ def collect_tickets_by_location(
     *,
     include_archive: bool = False,
 ) -> list[tuple[str, Ticket]]:
-    """Collect tickets from all branches and backlog with location labels.
-
-    Returns a list of ``(location_label, ticket)`` pairs where location_label
-    is e.g. ``"branch:feature-foo"``, ``"backlog"``, or ``"archive:backlog"``.
-    """
-
-    from kingdom.state import archive_root, backlog_root, branches_root
-
-    pairs: list[tuple[str, Ticket]] = []
-
-    branches_dir = branches_root(base)
-    if branches_dir.exists():
-        for branch_dir in branches_dir.iterdir():
-            if not branch_dir.is_dir():
-                continue
-            tickets_dir = branch_dir / "tickets"
-            if tickets_dir.exists():
-                label = f"branch:{branch_dir.name}"
-                for ticket in list_tickets(tickets_dir):
-                    pairs.append((label, ticket))
-
-    backlog_tickets = backlog_root(base) / "tickets"
-    if backlog_tickets.exists():
-        for ticket in list_tickets(backlog_tickets):
-            pairs.append(("backlog", ticket))
-
-    if include_archive:
-        archive_dir = archive_root(base)
-        if archive_dir.exists():
-            for archive_item in archive_dir.iterdir():
-                if not archive_item.is_dir():
-                    continue
-                tickets_dir = archive_item / "tickets"
-                if tickets_dir.exists():
-                    label = f"archive:{archive_item.name}"
-                    for ticket in list_tickets(tickets_dir):
-                        pairs.append((label, ticket))
-
-    return pairs
-
-
-# ---------------------------------------------------------------------------
-# Worklog author parsing and filtering
-# ---------------------------------------------------------------------------
-
-# Matches tagged worklog entries in both bracketed and unbracketed timestamp forms:
-#   - [HH:MM] [author] — ...
-#   - [YYYY-MM-DD HH:MM] [author] — ...
-WORKLOG_AUTHOR_RE = re.compile(r"^- \[[\d:. -]+\]\s+\[([^\]]+)\]\s+—")
-
-
-def parse_worklog_author(line: str) -> str:
-    """Extract the author tag from a worklog line.
-
-    Returns the author string if present, or ``"unknown"`` for untagged entries.
-    """
-    m = WORKLOG_AUTHOR_RE.match(line)
-    if m:
-        return m.group(1)
-    return "unknown"
-
-
-def filter_worklog_lines(lines: list[str], *, show_all: bool = False) -> list[str]:
-    """Filter worklog lines to lord-relevant entries.
-
-    By default keeps ``lord-*`` and ``unknown`` entries.
-    With ``show_all=True``, returns all lines unfiltered.
-
-    Continuation lines (indented, starting with spaces) follow their
-    parent bullet.
-    """
-    if show_all:
-        return lines
-
-    result: list[str] = []
-    include_current = False
-
-    for line in lines:
-        if line.startswith("- "):
-            author = parse_worklog_author(line)
-            include_current = author == "unknown" or author.startswith("lord-")
-        # else: continuation line — follows parent bullet's include decision
-
-        if include_current:
-            result.append(line)
-
-    return result
+    """Return every readable ticket with its location, preserving duplicate IDs."""
+    pairs = []
+    for location, path in ticket_paths(base, include_archive=include_archive):
+        try:
+            ticket = read_ticket(path)
+        except (FileNotFoundError, ValueError):
+            continue  # doctor reports malformed files
+        pairs.append((location, ticket))
+    return sorted(pairs, key=lambda pair: (pair[1].priority, pair[1].created))

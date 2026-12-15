@@ -106,7 +106,11 @@ def parse_frontmatter(content: str) -> tuple[FrontmatterDict, str]:
         if not line or ":" not in line:
             continue
         key, value = line.split(":", 1)
-        fm[key.strip()] = parse_yaml_value(value)
+        key = key.strip()
+        if key in {"id", "parent", "duplicate-of", "superseded-by"} and value.strip().isdigit():
+            fm[key] = value.strip()
+        else:
+            fm[key] = parse_yaml_value(value)
 
     return fm, body
 

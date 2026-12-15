@@ -11,7 +11,7 @@ import sys
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 import click
 import typer
@@ -24,20 +24,17 @@ from rich.text import Text
 
 from kingdom.state import (
     ExecutionContext,
-    archive_root,
-    backlog_root,
-    branch_root,
-    branches_root,
     clear_ticket_execution_contexts,
     compact_context_id,
     flock,
-    normalize_branch_name,
+    project_checkout,
     read_execution_ticket_context,
     record_execution_ticket_context,
     refresh_execution_context_activity,
-    resolve_current_run,
     resolve_execution_context,
+    state_root,
     ticket_assignment_lock_path,
+    tickets_root,
 )
 from kingdom.ticket import (
     STATUSES,
@@ -45,10 +42,11 @@ from kingdom.ticket import (
     TICKET_TYPES,
     AmbiguousTicketMatch,
     Ticket,
+    TicketMatch,
     append_worklog_entry,
     blocking_dependencies,
+    bound_ticket,
     collect_all_tickets,
-    collect_ticket_statuses,
     collect_tickets_by_location,
     delete_ticket,
     effective_resolution,
@@ -59,16 +57,15 @@ from kingdom.ticket import (
     find_ticket,
     generate_ticket_id,
     insert_markdown_section_entry,
-    list_tickets,
-    move_ticket,
     read_ticket,
     resolve_ticket_dependencies,
+    ticket_statuses,
     write_ticket,
 )
 
 from .display import STATUS_COLORS, STATUS_STYLES, console_width, error_console, print_error
 from .helpers import (
-    peasant_session_name,
+    install_skill,
     require_project_root,
     resolve_ticket_or_exit,
 )
@@ -78,33 +75,6 @@ ticket_app = typer.Typer(name="ticket", help="Manage tickets.")
 # Dependency management sub-app
 deps_app = typer.Typer(name="deps", help="Manage ticket dependencies.")
 ticket_app.add_typer(deps_app, name="deps")
-
-
-def get_tickets_dir(base: Path, backlog: bool = False) -> Path:
-    """Get the tickets directory for the current context."""
-    if backlog:
-        return backlog_root(base) / "tickets"
-
-    # Try to get current branch's tickets directory
-    try:
-        feature = resolve_current_run(base)
-        return branch_root(base, feature) / "tickets"
-    except RuntimeError:
-        # No active branch, use backlog
-        return backlog_root(base) / "tickets"
-
-
-def existing_branch_tickets_dir(base: Path, branch: str) -> Path:
-    """Resolve an explicit destination without creating or selecting a board."""
-    try:
-        destination = branch_root(base, branch) / "tickets"
-    except ValueError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from None
-    if not destination.is_dir():
-        print_error(f"Branch board '{branch}' does not exist. Initialize it with `kd start -- {shlex.quote(branch)}`.")
-        raise typer.Exit(code=1)
-    return destination
 
 
 def format_ticket_summary(tickets: list) -> str:
@@ -123,7 +93,7 @@ def format_ticket_summary(tickets: list) -> str:
     total = len(tickets)
     # Fixed display order
     parts = []
-    for label in ("open", "in_progress", "in_review", "closed"):
+    for label in ("backlog", "open", "in_progress", "in_review", "blocked", "closed"):
         if counts[label]:
             parts.append(f"{counts[label]} {label}")
     parts.append(f"{total} total")
@@ -135,6 +105,8 @@ def format_dep(dep_id: str, status_by_id: dict[str, str]) -> str:
 
     Closed deps get a checkmark (e.g. ``5afc ✓``), open/unknown deps are plain.
     """
+    if status_by_id.get(dep_id) == "ambiguous":
+        return f"{dep_id} (ambiguous)"
     if status_by_id.get(dep_id) == "closed":
         return f"{dep_id} ✓"
     return dep_id
@@ -144,7 +116,7 @@ def render_ticket_table(
     tickets: list[Ticket],
     *,
     show_location: bool = False,
-    locations: dict[str, str] | None = None,
+    locations: dict[Path | None, str] | None = None,
     status_by_id: dict[str, str] | None = None,
 ) -> None:
     """Render a list of tickets as a Rich table.
@@ -155,7 +127,7 @@ def render_ticket_table(
     Args:
         tickets: Tickets to display.
         show_location: Whether to include a Location column.
-        locations: Mapping of ticket id -> location label (used with show_location).
+        locations: Mapping of ticket path -> location label (used with show_location).
         status_by_id: Mapping of ticket id -> status string for dep annotation.
     """
     has_assignee = any(t.assignee for t in tickets)
@@ -198,7 +170,7 @@ def render_ticket_table(
         if has_deps:
             row.append(dep_str)
         if show_location:
-            loc = (locations or {}).get(ticket.id, "")
+            loc = (locations or {}).get(ticket.source_path, "")
             row.append(loc)
 
         table.add_row(*row)
@@ -322,7 +294,7 @@ def render_ticket_panel(
 
     # Relationship sections: blockers, blocking, children, linked
     if all_tickets is None:
-        all_tickets = collect_all_tickets(base)
+        all_tickets = collect_all_tickets(base, include_archive=True)
     relations: list[str] = []
 
     # Blockers: unclosed deps
@@ -349,12 +321,11 @@ def render_ticket_panel(
     if ticket.links:
         lines = []
         for link_id in ticket.links:
-            try:
-                link_result = find_ticket(base, link_id)
-            except AmbiguousTicketMatch:
-                link_result = None
-            if link_result:
-                lt = link_result.ticket
+            linked = [t for t in all_tickets if t.id == link_id]
+            if len(linked) > 1:
+                lines.append(f"- {link_id} (ambiguous)")
+            elif linked:
+                lt = linked[0]
                 lines.append(f"- {lt.id} ({lt.status}) {lt.title}")
             else:
                 lines.append(f"- {link_id} (not found)")
@@ -382,23 +353,14 @@ def ticket_create(
     body_text: Annotated[str | None, typer.Option("-b", "--body", help="Ticket description/body.")] = None,
     priority: Annotated[str, typer.Option("-p", "--priority", help="Priority (0-3 or p0-p3, 0 is highest).")] = "2",
     ticket_type: Annotated[str, typer.Option("--type", help="Ticket type (task, bug, feature, epic).")] = "task",
-    backlog: Annotated[bool, typer.Option("--backlog", help="Create in backlog instead of current branch.")] = False,
-    branch: Annotated[
-        str | None, typer.Option("--branch", help="File on an existing branch board without selecting it.")
-    ] = None,
+    backlog: Annotated[bool, typer.Option("--backlog", help="Save for later instead of opening now.")] = False,
     dep: Annotated[list[str] | None, typer.Option("--dep", help="Ticket ID(s) this depends on.")] = None,
     parent: Annotated[str | None, typer.Option("--parent", help="Parent ticket ID.")] = None,
     tags: Annotated[str | None, typer.Option("--tags", help="Comma-separated tags.")] = None,
     ac: Annotated[list[str] | None, typer.Option("--ac", help="Acceptance criteria (repeatable).")] = None,
 ) -> None:
-    """Create a ticket on the current or explicit branch board, or in backlog."""
+    """Create a Markdown ticket, initializing the project on first use."""
     from kingdom.state import ensure_base_layout
-
-    base = require_project_root()
-
-    if backlog and branch is not None:
-        print_error("--branch and --backlog are mutually exclusive.")
-        raise typer.Exit(code=1)
 
     if title and title_option:
         print_error("Provide the ticket title either positionally or with --title, not both.")
@@ -428,13 +390,11 @@ def ticket_create(
         print_error(f"Invalid type '{ticket_type}'. Valid types: {', '.join(sorted(TICKET_TYPES))}")
         raise typer.Exit(code=1)
 
-    # Ensure base layout exists
-    ensure_base_layout(base)
-
-    tickets_dir = (
-        existing_branch_tickets_dir(base, branch) if branch is not None else get_tickets_dir(base, backlog=backlog)
-    )
-    tickets_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        base = project_checkout()
+    except ValueError as exc:
+        print_error(str(exc))
+        raise typer.Exit(code=1) from None
 
     # Resolve dependency IDs
     resolved_deps: list[str] = []
@@ -452,9 +412,6 @@ def ticket_create(
     # Parse tags
     tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
 
-    # Generate unique ID
-    ticket_id = generate_ticket_id(tickets_dir)
-
     # Build body with acceptance criteria section
     body = description or ""
     ac_items = ac or []
@@ -464,29 +421,32 @@ def ticket_create(
     else:
         body = f"## Acceptance Criteria\n\n{ac_lines}"
 
-    # Create ticket
-    ticket = Ticket(
-        id=ticket_id,
-        status="open",
-        deps=resolved_deps,
-        links=[],
-        created=datetime.now(UTC),
-        type=ticket_type,
-        priority=priority_int,
-        title=title,
-        body=body,
-        parent=resolved_parent,
-        tags=tag_list,
-    )
-
-    ticket_path = tickets_dir / f"{ticket_id}.md"
-    write_ticket(ticket, ticket_path)
+    with flock(ticket_assignment_lock_path(base)):
+        # Hooks may already have written runtime activity in an otherwise fresh project.
+        first_use = not any(
+            (state_root(base) / name).exists() for name in (".gitignore", "tickets", "branches", "backlog", "archive")
+        )
+        ensure_base_layout(base, create_gitignore=first_use)
+        if first_use:
+            install_skill()
+        ticket_id = generate_ticket_id(base)
+        ticket = Ticket(
+            id=ticket_id,
+            status="backlog" if backlog else "open",
+            deps=resolved_deps,
+            type=ticket_type,
+            priority=priority_int,
+            title=title,
+            body=body,
+            parent=resolved_parent,
+            tags=tag_list,
+        )
+        ticket_path = tickets_root(base) / f"{ticket_id}.md"
+        write_ticket(ticket, ticket_path)
 
     dep_suffix = f" (depends on: {', '.join(resolved_deps)})" if resolved_deps else ""
-    in_backlog = tickets_dir == backlog_root(base) / "tickets"
-    location_label = " (backlog)" if in_backlog else ""
-    board_suffix = "" if in_backlog else f" (branch:{tickets_dir.parent.name})"
-    typer.echo(f"Created {ticket_id}{location_label}: {title}{dep_suffix}{board_suffix}")
+    location_label = " (backlog)" if backlog else ""
+    typer.echo(f"Created {ticket_id}{location_label}: {title}{dep_suffix}")
     typer.echo(str(ticket_path))
 
 
@@ -507,7 +467,7 @@ def ticket_list(
         typer.Option(
             "--status",
             "-s",
-            help="Filter by status (open, in_progress, in_review, closed).",
+            help="Filter by status (backlog, open, in_progress, in_review, blocked, closed).",
         ),
     ] = None,
     resolution: Annotated[
@@ -522,14 +482,14 @@ def ticket_list(
         int | None,
         typer.Option("--priority", "-p", help="Filter by priority (0-3)."),
     ] = None,
-    backlog: Annotated[bool, typer.Option("--backlog", help="List open tickets in backlog only.")] = False,
+    backlog: Annotated[bool, typer.Option("--backlog", help="List ideas saved for later.")] = False,
     assignee: Annotated[str | None, typer.Option("--assignee", "-A", help="Filter by assignee.")] = None,
     tag: Annotated[str | None, typer.Option("--tag", "-T", help="Filter by tag.")] = None,
     output_json: Annotated[bool, typer.Option("--json", help="Output as JSON (full ticket schema).")] = False,
     jq_filter: Annotated[str | None, typer.Option("--jq", help="Apply a jq filter (implies --json).")] = None,
     parent_id: Annotated[str | None, typer.Option("--parent", help="Show only children of this ticket.")] = None,
 ) -> None:
-    """List tickets in the current branch or all locations."""
+    """List selected tickets across the project."""
     if ready and blocked:
         print_error("--ready and --blocked are mutually exclusive.")
         raise typer.Exit(code=1)
@@ -586,13 +546,13 @@ def ticket_list(
             filtered = [t for t in filtered if t.parent == resolved_parent_id]
         return order_and_limit(filtered)
 
-    def output_tickets_json(tickets: list[Ticket], location_map: dict[str, str] | None = None) -> None:
+    def output_tickets_json(tickets: list[Ticket], location_map: dict[Path | None, str] | None = None) -> None:
         """Output tickets as JSON, optionally piping through jq."""
         data = []
         for t in tickets:
             d = ticket_to_json(t)
-            if location_map and t.id in location_map:
-                d["location"] = location_map[t.id]
+            if location_map and t.source_path in location_map:
+                d["location"] = location_map[t.source_path]
             data.append(d)
         if jq_filter:
             import shutil as sh
@@ -615,117 +575,67 @@ def ticket_list(
 
     base = require_project_root()
 
-    # Resolve --parent to a full ticket ID; --parent implies --all
+    # Include children across locations.
     resolved_parent_id: str | None = None
     if parent_id:
         parent_ticket = resolve_ticket_or_exit(base, parent_id, not_found_label="Parent ticket not found").ticket
         resolved_parent_id = parent_ticket.id
         all_tickets = True
 
-    # Readiness is global: dependencies may already be closed in another workspace or archive.
-    status_by_id = collect_ticket_statuses(base)
-
+    pairs = collect_tickets_by_location(base, include_archive=True)
+    status_by_id = ticket_statuses(t for _, t in pairs)
     if backlog:
-        backlog_dir = backlog_root(base) / "tickets"
-        backlog_pairs: list[tuple[str, Ticket]] = []
-        if backlog_dir.exists():
-            backlog_pairs.extend(("backlog", ticket) for ticket in list_tickets(backlog_dir))
+        if status and status != "backlog":
+            print_error("--backlog cannot be combined with a different status.")
+            raise typer.Exit(code=1)
+        status = "backlog"
+    if all_tickets and not resolved_parent_id:
+        include_closed = True
+
+    candidates = []
+    locations = {}
+    for loc, ticket in pairs:
+        if loc.startswith("archive:") and ticket.status == "open" and not (all_tickets or status == "open"):
+            continue
+        if not (all_tickets or status) and ticket.status == "backlog":
+            continue
+        candidates.append(ticket)
+        locations[ticket.source_path] = loc
+    tickets = apply_all_filters(candidates, status_by_id)
+    if output_json:
+        output_tickets_json(tickets, locations)
+    elif not tickets:
+        closed = sum(t.status == "closed" for _, t in pairs)
         if recently_closed:
-            archive_backlog_dir = archive_root(base) / "backlog" / "tickets"
-            if archive_backlog_dir.exists():
-                backlog_pairs.extend(("archive:backlog", ticket) for ticket in list_tickets(archive_backlog_dir))
-        all_backlog_tickets = [ticket for _, ticket in backlog_pairs]
-        tickets = apply_all_filters(all_backlog_tickets, status_by_id)
-        filtered_ids = {ticket.id for ticket in tickets}
-        location_map = {
-            ticket.id: location_name for location_name, ticket in backlog_pairs if ticket.id in filtered_ids
-        }
-
-        if output_json:
-            output_tickets_json(tickets, location_map)
+            typer.echo("No recently closed tickets found.")
+        elif backlog:
+            typer.echo('No backlog tickets. Save an idea with kd tk create --backlog "Title".')
+        elif closed and not any((status, ready, blocked, parent_id, resolution, tag, assignee, priority is not None)):
+            typer.echo(f"No open tickets ({closed} closed). Use kd tk ls --closed to include them.")
         else:
-            if not tickets:
-                if recently_closed:
-                    typer.echo("No recently closed backlog tickets.")
-                elif (closed_count := sum(1 for t in all_backlog_tickets if t.status == "closed")) and (
-                    not include_closed and status is None and not ready and not blocked
-                ):
-                    typer.echo(f"No open backlog tickets ({closed_count} closed). Use --closed to show them.")
-                else:
-                    typer.echo('No backlog tickets. Create one with `kd tk create --backlog "title"`.')
-                return
-            render_ticket_table(tickets, status_by_id=status_by_id)
-            typer.echo(format_ticket_summary(tickets))
-        return
-
-    if all_tickets:
-        pairs = collect_tickets_by_location(base, include_archive=recently_closed)
-        all_filtered: list[Ticket] = []
-        location_map: dict[str, str] = {}
-        for location_name, ticket in pairs:
-            location_map[ticket.id] = location_name
-            all_filtered.append(ticket)
-        all_filtered = apply_all_filters(all_filtered, status_by_id)
-        # Re-build location_map for only the filtered set
-        filtered_ids = {t.id for t in all_filtered}
-        location_map = {tid: loc for tid, loc in location_map.items() if tid in filtered_ids}
-
-        if output_json:
-            output_tickets_json(all_filtered, location_map)
-        else:
-            if not all_filtered:
-                if recently_closed:
-                    typer.echo("No recently closed tickets found across any branch or backlog.")
-                elif (closed_count := sum(1 for _, t in pairs if t.status == "closed")) and (
-                    not include_closed and status is None and not ready and not blocked
-                ):
-                    typer.echo(f"No open tickets ({closed_count} closed). Use --closed to show them.")
-                else:
-                    typer.echo('No tickets found across any branch or backlog. Create one with `kd tk create "title"`.')
-                return
-            show_location = not resolved_parent_id or len(set(location_map.values())) > 1
-            render_ticket_table(
-                all_filtered,
-                show_location=show_location,
-                locations=location_map,
-                status_by_id=status_by_id,
-            )
-            typer.echo(format_ticket_summary(all_filtered))
+            typer.echo("No tickets found." if pairs else 'No tickets found. Create one with kd tk create "Title".')
     else:
-        # List tickets for current branch only
-        tickets_dir = get_tickets_dir(base)
-        all_branch_tickets = list_tickets(tickets_dir)
-        tickets = apply_all_filters(all_branch_tickets, status_by_id)
-
-        if output_json:
-            output_tickets_json(tickets)
-        else:
-            if not tickets:
-                if recently_closed:
-                    typer.echo("No recently closed tickets found on this branch.")
-                elif (closed_count := sum(1 for t in all_branch_tickets if t.status == "closed")) and (
-                    not include_closed and status is None and not ready and not blocked
-                ):
-                    typer.echo(f"No open tickets ({closed_count} closed). Use --closed to show them.")
-                else:
-                    typer.echo('No tickets found. Create one with `kd tk create "title"`.')
-                return
-            render_ticket_table(tickets, status_by_id=status_by_id)
-            typer.echo(format_ticket_summary(tickets))
+        render_ticket_table(
+            tickets,
+            show_location=all_tickets and not parent_id and any(locations[t.source_path] != "project" for t in tickets),
+            locations=locations,
+            status_by_id=status_by_id,
+        )
+        typer.echo(format_ticket_summary(tickets))
 
 
 @ticket_app.command("show", help="Show a ticket.")
 def ticket_show(
     ticket_ids: Annotated[
-        list[str] | None, typer.Argument(help="Ticket ID(s) (full or partial). Omit to show ticket assigned to 'hand'.")
+        list[str] | None, typer.Argument(help="Ticket ID(s) (full or partial). Omit for this session's ticket.")
     ] = None,
-    all_tickets: Annotated[bool, typer.Option("--all", "-a", help="Show all tickets on the current branch.")] = False,
+    all_tickets: Annotated[bool, typer.Option("--all", "-a", help="Show all selected tickets.")] = False,
     output_json: Annotated[bool, typer.Option("--json", help="Output as JSON.")] = False,
     rich: Annotated[bool, typer.Option("--rich", help="Render the human-friendly Rich panel view.")] = False,
 ) -> None:
     """Display raw Markdown plus resolved dependency readiness by default.
 
-    Use --rich for the framed human view. With no args, shows the ticket assigned to 'hand'.
+    Use --rich for the framed human view. With no args, shows this session's ticket.
     """
     base = require_project_root()
 
@@ -733,41 +643,17 @@ def ticket_show(
     pairs: list[tuple[Ticket, Path]] = []
 
     if all_tickets:
-        try:
-            feature = resolve_current_run(base)
-        except RuntimeError:
-            print_error("No active session. Use `kd start` first.")
-            raise typer.Exit(code=1) from None
-        tickets_dir = branch_root(base, feature) / "tickets"
-        if tickets_dir.exists():
-            for ticket_file in sorted(tickets_dir.glob("*.md")):
-                with contextlib.suppress(ValueError, FileNotFoundError):
-                    pairs.append((read_ticket(ticket_file), ticket_file))
+        pairs = [(t, t.source_path) for t in collect_all_tickets(base) if t.source_path and t.status != "backlog"]
         if not pairs:
-            typer.echo('No tickets on this branch. Create one with `kd tk create "title"`.')
-            raise typer.Exit(code=0)
+            typer.echo("[]" if output_json else "No selected tickets. Use kd tk create to add one.")
+            return
     elif ticket_ids:
         for tid in ticket_ids:
             match = resolve_ticket_or_exit(base, tid)
             pairs.append((match.ticket, match.path))
     else:
-        # No args: find ticket assigned to "hand"
-        try:
-            feature = resolve_current_run(base)
-        except RuntimeError:
-            print_error("No active session. Use `kd start` first.")
-            raise typer.Exit(code=1) from None
-        tickets_dir = branch_root(base, feature) / "tickets"
-        if tickets_dir.exists():
-            for t in list_tickets(tickets_dir):
-                if t.assignee == "hand":
-                    result = find_ticket(base, t.id)
-                    if result:
-                        pairs.append((result.ticket, result.path))
-                    break
-        if not pairs:
-            print_error("No ticket assigned to 'hand'. Use `kd tk assign <id> hand`.")
-            raise typer.Exit(code=1)
+        match = current_match(base)
+        pairs.append((match.ticket, match.path))
 
     # Render
     if output_json:
@@ -777,7 +663,7 @@ def ticket_show(
         typer.echo(json.dumps(results_json if len(results_json) > 1 else results_json[0], indent=2))
     elif rich:
         console = Console()
-        cached_tickets = collect_all_tickets(base) if len(pairs) > 1 else None
+        cached_tickets = collect_all_tickets(base, include_archive=True) if len(pairs) > 1 else None
         for i, (ticket, ticket_path) in enumerate(pairs):
             if i > 0:
                 console.print()  # separator between tickets
@@ -808,236 +694,65 @@ def ticket_find(
     typer.echo(ticket_path.resolve())
 
 
-def update_ticket_status(
-    ticket_id: str,
-    new_status: str,
-    *,
-    assignee: str | None = None,
-    clear_assignee: bool = False,
-) -> Ticket:
-    """Helper to update a ticket's status."""
-    base = require_project_root()
-
-    match = resolve_ticket_or_exit(base, ticket_id)
-    ticket = match.ticket
-    ticket_path = match.path
-    old_status = ticket.status
-    ticket.status = new_status
-    if assignee is not None or clear_assignee:
-        ticket.assignee = assignee
-    write_ticket(ticket, ticket_path)
-
-    # Auto-archive: closing a backlog ticket moves it to archive/backlog/tickets/
-    backlog_tickets = backlog_root(base) / "tickets"
-    archive_backlog_tickets = archive_root(base) / "backlog" / "tickets"
-    if new_status == "closed" and ticket_path.parent.resolve() == backlog_tickets.resolve():
-        ticket_path = move_ticket(ticket_path, archive_backlog_tickets)
-
-    # Auto-restore: reopening/starting an archived backlog ticket moves it back to backlog
-    if new_status in ("open", "in_progress") and ticket_path.parent.resolve() == archive_backlog_tickets.resolve():
-        ticket_path = move_ticket(ticket_path, backlog_tickets)
-
-    typer.echo(f"{ticket.id}: {old_status} → {new_status} — {ticket.title}")
-
-    # Show newly unblocked tickets when closing
-    if new_status == "closed":
-        unblocked = find_newly_unblocked(ticket.id, base)
-        if unblocked:
-            typer.echo("")
-            typer.echo(f"Unblocked {len(unblocked)} ticket(s):")
-            for t in unblocked:
-                typer.echo(f"  {t.id} [P{t.priority}] — {t.title}")
-
-    return ticket
-
-
-def execution_context_location(base: Path, ticket_path: Path) -> str:
-    backlog_tickets = (backlog_root(base) / "tickets").resolve()
-    archive_backlog_tickets = (archive_root(base) / "backlog" / "tickets").resolve()
-    ticket_parent = ticket_path.parent.resolve()
-
-    if ticket_parent in (backlog_tickets, archive_backlog_tickets):
-        return "backlog"
-
-    archive = archive_root(base).resolve()
+def calling_context() -> ExecutionContext | None:
     try:
-        archived = ticket_parent.relative_to(archive)
-    except ValueError:
-        pass
-    else:
-        if len(archived.parts) >= 2 and archived.parts[1] == "tickets":
-            return f"archive:{archived.parts[0]}"
-
-    branches = branches_root(base).resolve()
-    try:
-        relative = ticket_parent.relative_to(branches)
-    except ValueError:
-        return f"branch:{normalize_branch_name(resolve_current_run(base))}"
-
-    if len(relative.parts) >= 2 and relative.parts[1] == "tickets":
-        return f"branch:{relative.parts[0]}"
-    return f"branch:{normalize_branch_name(resolve_current_run(base))}"
-
-
-def ticket_from_execution_binding(base: Path, binding: dict[str, Any]) -> tuple[Ticket, Path] | None:
-    ticket_id = binding.get("ticket_id")
-    location = binding.get("location")
-    if not isinstance(ticket_id, str) or not ticket_id:
-        return None
-
-    if location == "backlog":
-        tickets_dir = backlog_root(base) / "tickets"
-    elif isinstance(location, str) and location.startswith("archive:"):
-        tickets_dir = archive_root(base) / location.removeprefix("archive:") / "tickets"
-    elif isinstance(location, str) and location.startswith("branch:"):
-        tickets_dir = branch_root(base, location.removeprefix("branch:")) / "tickets"
-    else:
-        return None
-
-    ticket_path = tickets_dir / f"{ticket_id}.md"
-    try:
-        ticket = read_ticket(ticket_path)
-    except (FileNotFoundError, ValueError, OSError):
-        return None
-    if ticket.id == ticket_id:
-        return ticket, ticket_path
-    return None
-
-
-def unassign_previous_context_ticket(base: Path, context_id: str, previous_ticket_id: str, new_ticket_id: str) -> None:
-    if previous_ticket_id == new_ticket_id:
-        return
-    try:
-        result = find_ticket(base, previous_ticket_id)
-    except AmbiguousTicketMatch:
-        return
-    if result is None or result.ticket.assignee != context_id:
-        return
-    result.ticket.assignee = None
-    write_ticket(result.ticket, result.path)
-
-
-@ticket_app.command("start", help="Mark a ticket as in_progress.")
-def ticket_start(
-    ticket_id: Annotated[str, typer.Argument(help="Ticket ID (full or partial).")],
-) -> None:
-    """Set ticket status to in_progress and bind it to this execution context."""
-    base = require_project_root()
-    try:
-        feature = resolve_current_run(base)
-    except RuntimeError:
-        print_error("No active session. Use `kd start` first.")
-        raise typer.Exit(code=1) from None
-
-    try:
-        context = resolve_execution_context()
+        return resolve_execution_context()
     except ValueError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from None
-    if context is None:
-        print_error("No execution context detected. Set KD_CONTEXT before starting a ticket.")
+
+
+def current_match(base: Path, *, quiet: bool = False) -> TicketMatch:
+    context = calling_context()
+    if context:
+        with flock(ticket_assignment_lock_path(base)):
+            binding = read_execution_ticket_context(base, context)
+            if binding and binding.get("active") is not False:
+                match = bound_ticket(base, binding)
+                if match:
+                    refresh_execution_context_activity(base, context, match.ticket.id)
+                    return match
+    if not quiet:
+        print_error("No current ticket for this session. See kd status or run `kd tk start <id>`.")
+    raise typer.Exit(code=1)
+
+
+def start_match(base: Path, match: TicketMatch, context: ExecutionContext | None) -> None:
+    """Change only the calling session's focus. Caller holds the lifecycle lock."""
+    ticket = match.ticket
+    previous = ticket.status
+    if previous == "closed":
+        print_error(f"Ticket {ticket.id} is closed. Run `kd tk reopen {ticket.id}` first.")
         raise typer.Exit(code=1)
+    if previous != "in_progress":
+        ticket.status = "in_progress"
+        write_ticket(ticket, match.path)
+    if context:
+        record_execution_ticket_context(base, context, ticket.id, location=match.location)
+    else:
+        typer.echo("No session detected. Set KD_CONTEXT to track your activity.", err=True)
+    if previous == "in_progress":
+        typer.echo(f"{ticket.id}: continuing — {ticket.title}")
+    else:
+        typer.echo(f"{ticket.id}: {previous} → in_progress — {ticket.title}")
 
-    ticket = resolve_ticket_or_exit(base, ticket_id).ticket
+
+@ticket_app.command("start", help="Start work and set this session's current ticket.")
+def ticket_start(ticket_id: str) -> None:
+    base = require_project_root()
+    context = calling_context()
     with flock(ticket_assignment_lock_path(base)):
-        ticket_path = resolve_ticket_or_exit(base, ticket.id).path
-        location = execution_context_location(base, ticket_path)
-        previous_binding = read_execution_ticket_context(base, context)
-        if previous_binding:
-            previous_ticket_id = previous_binding["ticket_id"]
-            unassign_previous_context_ticket(base, context.context_id, previous_ticket_id, ticket.id)
-
-        ticket = update_ticket_status(ticket.id, "in_progress", assignee=context.context_id)
-        clear_ticket_execution_contexts(base, ticket.id)
-
-        record_execution_ticket_context(base, context, ticket.id, feature=feature, location=location)
+        start_match(base, resolve_ticket_or_exit(base, ticket_id), context)
 
 
-@ticket_app.command("current", help="Show the ticket bound to this execution context.")
+@ticket_app.command("current", help="Show this session's current ticket.")
 def ticket_current(
     output_json: Annotated[bool, typer.Option("--json", help="Output as JSON.")] = False,
     id_only: Annotated[bool, typer.Option("--id", help="Print only the ticket ID.")] = False,
-    exclude_peasant: Annotated[
-        bool, typer.Option("--exclude-peasant", help="Skip peasant-assigned tickets; fall back to epic.")
-    ] = False,
-    branch_fallback: Annotated[
-        bool,
-        typer.Option("--branch-fallback", help="Explicitly choose the first in-progress ticket on the branch."),
-    ] = False,
 ) -> None:
-    """Find and display the ticket bound to the calling execution context."""
     base = require_project_root()
-
-    try:
-        feature = resolve_current_run(base)
-    except RuntimeError:
-        if id_only:
-            raise typer.Exit(code=1) from None
-        print_error("No active session. Use `kd start` first.")
-        raise typer.Exit(code=1) from None
-
-    if branch_fallback:
-        tickets_dir = branch_root(base, feature) / "tickets"
-        in_progress = list_tickets(tickets_dir) if tickets_dir.exists() else []
-        in_progress = [ticket for ticket in in_progress if ticket.status == "in_progress"]
-        if exclude_peasant:
-            in_progress = [ticket for ticket in in_progress if not (ticket.assignee or "").startswith("peasant-")]
-        if not in_progress:
-            if id_only:
-                raise typer.Exit(code=1)
-            print_error("No in-progress ticket on this branch.")
-            raise typer.Exit(code=1)
-        ticket = in_progress[0]
-        ticket_path = tickets_dir / f"{ticket.id}.md"
-    else:
-        try:
-            context = resolve_execution_context()
-        except ValueError as exc:
-            if id_only:
-                raise typer.Exit(code=1) from None
-            print_error(str(exc))
-            raise typer.Exit(code=1) from None
-        if context is None:
-            if id_only:
-                raise typer.Exit(code=1)
-            print_error("No execution context detected. Set KD_CONTEXT or use --branch-fallback.")
-            raise typer.Exit(code=1)
-
-        with flock(ticket_assignment_lock_path(base)):
-            binding = read_execution_ticket_context(base, context)
-            if binding is None or binding.get("feature") != normalize_branch_name(feature):
-                if id_only:
-                    raise typer.Exit(code=1)
-                print_error(
-                    "No ticket bound to this execution context. Run `kd tk start <id>` or use `--branch-fallback`."
-                )
-                raise typer.Exit(code=1)
-
-            bound_ticket = ticket_from_execution_binding(base, binding)
-            if bound_ticket is None:
-                if id_only:
-                    raise typer.Exit(code=1)
-                print_error(f"Bound ticket {binding['ticket_id']} cannot be found. Run `kd tk start <id>` to recover.")
-                raise typer.Exit(code=1)
-            ticket, ticket_path = bound_ticket
-            wrong_assignee = ticket.assignee != context.context_id
-            excluded = exclude_peasant and (ticket.assignee or "").startswith("peasant-")
-            if ticket.status != "in_progress" or wrong_assignee or excluded:
-                if id_only:
-                    raise typer.Exit(code=1)
-                print_error(
-                    f"Bound ticket {ticket.id} is no longer active for this execution context. "
-                    "Run `kd tk start <id>` to recover."
-                )
-                raise typer.Exit(code=1)
-            record_execution_ticket_context(
-                base,
-                context,
-                ticket.id,
-                feature=feature,
-                location=binding.get("location"),
-            )
-
+    match = current_match(base, quiet=id_only)
+    ticket, ticket_path = match.ticket, match.path
     if id_only:
         typer.echo(ticket.id)
         return
@@ -1180,7 +895,7 @@ def ticket_close(
 
     # Block closing an epic with open children
     if ticket.type == "epic":
-        all_known = collect_all_tickets(base)
+        all_known = collect_all_tickets(base, include_archive=True)
         open_children = [t for t in all_known if t.parent == ticket.id and t.status != "closed"]
         if open_children:
             print_error(f"Cannot close epic {ticket.id}: {len(open_children)} child ticket(s) still open")
@@ -1199,24 +914,6 @@ def ticket_close(
             f'Retry with `kd tk close {ticket.id} --resolution {close_resolution} --reason "..."`.'
         )
         raise typer.Exit(code=1)
-
-    # Warn if an active peasant is working on this ticket
-    try:
-        feature = resolve_current_run(base)
-        from kingdom.session import list_active_agents
-
-        active = list_active_agents(base, feature)
-        active_peasants = [
-            a
-            for a in active
-            if a.name.startswith("peasant-") and a.ticket == ticket.id and a.status not in ("done", "failed", "stopped")
-        ]
-        if active_peasants:
-            names = ", ".join(a.name for a in active_peasants)
-            error_console.print(f"[yellow]Warning:[/yellow] active peasant(s) on this ticket: {names}")
-            error_console.print("Consider stopping them first with `kd peasant stop`.")
-    except RuntimeError:
-        pass  # no active branch — skip the check
 
     with flock(ticket_assignment_lock_path(base)):
         match = resolve_ticket_or_exit(base, ticket.id)
@@ -1250,21 +947,12 @@ def ticket_close(
         clear_ticket_execution_contexts(base, ticket.id, now=closed_at)
 
         if reason:
-            from kingdom.harness import format_worklog_timestamp
-
             append_worklog_entry(
                 ticket_path,
                 f"Closed: {reason}",
                 timestamp=closed_at,
-                timestamp_text=format_worklog_timestamp(closed_at),
                 author=ticket.closed_context,
             )
-
-        # Auto-archive: closing a backlog ticket moves it to archive/backlog/tickets/
-        backlog_tickets = backlog_root(base) / "tickets"
-        archive_backlog_tickets = archive_root(base) / "backlog" / "tickets"
-        if ticket_path.parent.resolve() == backlog_tickets.resolve():
-            ticket_path = move_ticket(ticket_path, archive_backlog_tickets)
 
     typer.echo(f"{ticket.id}: {old_status} → closed — {ticket.title}")
 
@@ -1317,10 +1005,6 @@ def ticket_reopen(
         ticket.assignee = None
         write_ticket(ticket, ticket_path)
 
-        archive_backlog_tickets = archive_root(base) / "backlog" / "tickets"
-        if ticket_path.parent.resolve() == archive_backlog_tickets.resolve():
-            ticket_path = move_ticket(ticket_path, backlog_root(base) / "tickets")
-
         clear_ticket_execution_contexts(base, ticket.id, now=reopened_at)
 
     typer.echo(f"{ticket.id}: {old_status} → open — {ticket.title}")
@@ -1334,10 +1018,18 @@ def ticket_status(
     """Set ticket status to any arbitrary string."""
     base = require_project_root()
     with flock(ticket_assignment_lock_path(base)):
-        ticket = update_ticket_status(ticket_id, status, clear_assignee=status != "in_progress")
-        if status == "in_progress":
-            return
-        clear_ticket_execution_contexts(base, ticket.id)
+        match = resolve_ticket_or_exit(base, ticket_id)
+        ticket = match.ticket
+        if status == "closed" or ticket.status == "closed":
+            print_error("Use kd tk close or kd tk reopen to change a terminal status.")
+            raise typer.Exit(code=1)
+        old_status = ticket.status
+        ticket.status = status
+        if status in {"open", "backlog"}:
+            ticket.assignee = None
+            clear_ticket_execution_contexts(base, ticket.id)
+        write_ticket(ticket, match.path)
+        typer.echo(f"{ticket.id}: {old_status} → {status} — {ticket.title}")
 
 
 @ticket_app.command("delete", help="Permanently delete a ticket file.")
@@ -1350,21 +1042,6 @@ def ticket_delete(
     match = resolve_ticket_or_exit(base, ticket_id)
     ticket = match.ticket
     ticket_path = match.path
-
-    # Guard: refuse to delete if a peasant is actively working on this ticket
-    branch_dir = ticket_path.parent.parent  # .kd/branches/<branch> or .kd/backlog
-    if branch_dir.parent.name == "branches":
-        from kingdom.session import get_agent_state
-
-        branch_name = branch_dir.name
-        session_name = peasant_session_name(ticket.id)
-        state = get_agent_state(base, branch_name, session_name)
-        if state.status in ("working", "needs_king_review"):
-            print_error(
-                f"Ticket {ticket.id} has an active peasant (status: {state.status}). "
-                f"Stop it first with `kd peasant stop {ticket.id}`."
-            )
-            raise typer.Exit(code=1)
 
     if not force:
         confirm = typer.confirm(f"Delete {ticket.id} — {ticket.title}?")
@@ -1453,8 +1130,9 @@ def deps_tree(
 
     root_ticket = resolve_ticket_or_exit(base, ticket_id).ticket
 
-    all_tickets = collect_all_tickets(base)
-    ticket_map = {t.id: t for t in all_tickets}
+    all_tickets = collect_all_tickets(base, include_archive=True)
+    statuses = ticket_statuses(all_tickets)
+    ticket_map = {t.id: t for t in all_tickets if statuses[t.id] != "ambiguous"}
     seen: set[str] = set()
 
     if output_json:
@@ -1463,7 +1141,7 @@ def deps_tree(
             t = ticket_map.get(tid)
             node: dict = {
                 "id": tid,
-                "status": t.status if t else "unknown",
+                "status": statuses.get(tid, "unknown"),
                 "title": t.title if t else None,
             }
             if tid in ancestors:
@@ -1484,7 +1162,7 @@ def deps_tree(
     def print_tree(tid: str, prefix: str = "", last: bool = True, ancestors: frozenset[str] = frozenset()) -> None:
         t = ticket_map.get(tid)
         connector = "└── " if last else "├── "
-        label = f"{tid} [{t.status}] {t.title}" if t else f"{tid} [unknown]"
+        label = f"{tid} [{t.status}] {t.title}" if t else f"{tid} [{statuses.get(tid, 'unknown')}]"
 
         # Always detect cycles to prevent infinite recursion
         if tid in ancestors:
@@ -1517,11 +1195,14 @@ def deps_tree(
 def deps_cycle() -> None:
     """Find and report any dependency cycles among open tickets."""
     base = require_project_root()
-    all_tickets = collect_all_tickets(base)
+    all_tickets = collect_all_tickets(base, include_archive=True)
     # Filter to non-closed tickets (open, in_progress, in_review)
-    open_tickets = [t for t in all_tickets if t.status != "closed"]
+    statuses = ticket_statuses(all_tickets)
+    open_tickets = [t for t in all_tickets if t.status != "closed" and statuses[t.id] != "ambiguous"]
     ticket_map = {t.id: t for t in open_tickets}
 
+    for dep in sorted({d for t in open_tickets for d in t.deps if statuses.get(d) == "ambiguous"}):
+        print_error(f"Skipping ambiguous dependency {dep}.")
     # DFS cycle detection
     WHITE, GRAY, BLACK = 0, 1, 2
     color = {t.id: WHITE for t in open_tickets}
@@ -1635,11 +1316,8 @@ def ticket_assign(
         match = resolve_ticket_or_exit(base, ticket_id)
         ticket = match.ticket
         ticket_path = match.path
-        changed_owner = ticket.assignee != agent
         ticket.assignee = agent
         write_ticket(ticket, ticket_path)
-        if changed_owner:
-            clear_ticket_execution_contexts(base, ticket.id)
 
     typer.echo(f"{ticket.id}: assigned to {agent}")
 
@@ -1657,7 +1335,6 @@ def ticket_unassign(
         ticket_path = match.path
         ticket.assignee = None
         write_ticket(ticket, ticket_path)
-        clear_ticket_execution_contexts(base, ticket.id)
 
     typer.echo(f"{ticket.id}: unassigned")
 
@@ -1707,262 +1384,54 @@ def ticket_parent(
             typer.echo(f"{ticket.id}: parent set to {parent_ticket.id}")
 
 
-def defer_tickets_locked(base: Path, ticket_ids: list[str], reason: str, context_id: str | None) -> None:
-    from kingdom.session import find_active_peasant_branch
-
-    backlog_tickets = backlog_root(base) / "tickets"
-    validated: list[tuple[Ticket, Path, str]] = []
-    already_backlogged: list[Ticket] = []
-    seen_ids: set[str] = set()
-    for ticket_id in ticket_ids:
-        match = resolve_ticket_or_exit(base, ticket_id)
-        ticket = match.ticket
-        ticket_path = match.path
-        if ticket.id in seen_ids:
-            continue
-        seen_ids.add(ticket.id)
-
-        location = execution_context_location(base, ticket_path)
-        if location == "backlog":
-            already_backlogged.append(ticket)
-            continue
-        if location.startswith("archive:"):
-            print_error(f"Ticket {ticket.id} is archived and cannot be deferred.")
-            raise typer.Exit(code=1)
-        if ticket.status == "closed":
-            print_error(f"Ticket {ticket.id} is closed and cannot be deferred.")
-            raise typer.Exit(code=1)
-
-        session_name = peasant_session_name(ticket.id)
-        owning_branch = find_active_peasant_branch(base, session_name)
-        if owning_branch:
-            print_error(
-                f"Ticket {ticket.id} has an active peasant session on branch '{owning_branch}'.\n"
-                f"Stop the peasant first: `kd peasant stop {ticket.id}`"
-            )
-            raise typer.Exit(code=1)
-
-        assignee = ticket.assignee or ""
-        native_owner = ":" in assignee and not assignee.startswith("peasant-")
-        if ticket.status == "in_progress" and native_owner and assignee != context_id:
-            print_error(f"Ticket {ticket.id} is owned by another execution context ({compact_context_id(assignee)}).")
-            raise typer.Exit(code=1)
-
-        destination = backlog_tickets / ticket_path.name
-        if destination.exists():
-            print_error(f"Ticket {ticket.id} already has a conflicting backlog file: {destination}")
-            raise typer.Exit(code=1)
-        validated.append((ticket, ticket_path, location))
-
-    deferred_at = datetime.now(UTC).replace(microsecond=0)
-    timestamp = deferred_at.isoformat().replace("+00:00", "Z")
-    actor = context_id or "unavailable"
-    for ticket, ticket_path, location in validated:
-        previous_status = ticket.status
-        previous_assignee = ticket.assignee or "unassigned"
-        lifecycle_entry = (
-            f"- {timestamp} [{actor}] — deferred "
-            f"[source: {location}] [previous status: {previous_status}] "
-            f"[previous assignee: {previous_assignee}]: {reason}"
-        )
-        ticket.body = insert_markdown_section_entry(ticket.body, "Lifecycle", lifecycle_entry).strip()
-        ticket.status = "open"
-        ticket.assignee = None
-        write_ticket(ticket, ticket_path)
-        clear_ticket_execution_contexts(base, ticket.id, now=deferred_at)
-
-        move_ticket(ticket_path, backlog_tickets)
-        typer.echo(f"Deferred {ticket.id} to backlog — {ticket.title}")
-
-    for ticket in already_backlogged:
-        typer.echo(f"Ticket {ticket.id} is already in backlog")
-
-
-@ticket_app.command(
-    "move", help="Relocate a branch, backlog, or archived ticket to a branch without changing its state."
-)
-def ticket_move(
-    ticket_id: Annotated[str, typer.Argument(help="Ticket ID (full or partial).")],
-    to_branch: Annotated[str, typer.Option("--to-branch", help="Existing destination branch board.")],
-) -> None:
-    """Move a ticket verbatim, preserving closure evidence and custom frontmatter."""
-    from kingdom.session import find_active_peasant_branch
-
+@ticket_app.command("defer", help="Return unfinished tickets to the backlog.")
+def ticket_defer(ticket_ids: list[str], reason: Annotated[str, typer.Option("--reason", "-m")] = "") -> None:
     base = require_project_root()
-    destination = existing_branch_tickets_dir(base, to_branch)
-    target = normalize_branch_name(to_branch)
     with flock(ticket_assignment_lock_path(base)):
-        match = resolve_ticket_or_exit(base, ticket_id)
-        ticket = match.ticket
-        source = match.path
-        if source.parent == destination:
-            typer.echo(f"Ticket {ticket.id} is already on branch '{target}'.")
-            return
-
-        if find_active_peasant_branch(base, peasant_session_name(ticket.id)):
-            print_error(f"Ticket {ticket.id} has an active peasant. Stop it first: `kd peasant stop {ticket.id}`.")
-            raise typer.Exit(code=1)
-        assignee = ticket.assignee or ""
-        if ticket.status in {"in_progress", "in_review"} and ":" in assignee:
-            print_error(
-                f"Ticket {ticket.id} has an active execution-context owner ({compact_context_id(assignee)}). "
-                "Finish or release that ownership before moving it."
-            )
-            raise typer.Exit(code=1)
-
-        location = match.location
-        try:
-            move_ticket(source, destination)
-        except (FileExistsError, FileNotFoundError) as exc:
-            print_error(str(exc))
-            raise typer.Exit(code=1) from None
-        clear_ticket_execution_contexts(base, ticket.id)
-
-        typer.echo(f"Moved {ticket.id} from {location} to branch:{target} — {ticket.title}")
+        matches = [resolve_ticket_or_exit(base, tid) for tid in ticket_ids]
+        for match in matches:
+            if match.ticket.status == "closed":
+                print_error(f"Ticket {match.ticket.id} is closed.")
+                raise typer.Exit(code=1)
+        for match in {m.path: m for m in matches}.values():
+            ticket = match.ticket
+            if ticket.status == "backlog":
+                typer.echo(f"Ticket {ticket.id} is already in backlog")
+                continue
+            ticket.status = "backlog"
+            ticket.assignee = None
+            if reason.strip():
+                timestamp = datetime.now(UTC).isoformat(timespec="seconds")
+                ticket.body = insert_markdown_section_entry(
+                    ticket.body, "Lifecycle", f"- {timestamp} — deferred: {reason}"
+                ).strip()
+            write_ticket(ticket, match.path)
+            clear_ticket_execution_contexts(base, ticket.id)
+            typer.echo(f"Deferred {ticket.id} to backlog — {ticket.title}")
 
 
-@ticket_app.command("defer", help="Return branch work to the backlog for later.")
-def ticket_defer(
-    ticket_ids: Annotated[list[str], typer.Argument(help="Ticket ID(s) (full or partial).")],
-    reason: Annotated[str, typer.Option("--reason", "-m", help="Why this work is being deferred.")],
-) -> None:
-    """Reset branch work to open/unassigned and return it to backlog."""
-    base = require_project_root()
-    reason = " ".join(reason.splitlines()).strip()
-    if not reason:
-        print_error("--reason must be non-empty")
-        raise typer.Exit(code=1)
-
-    try:
-        context = resolve_execution_context()
-    except ValueError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from None
-    context_id = context.context_id if context else None
-
-    with flock(ticket_assignment_lock_path(base)):
-        defer_tickets_locked(base, ticket_ids, reason, context_id)
-
-
-def start_pulled_ticket(
-    base: Path,
-    feature: str,
-    context: ExecutionContext,
-    ticket: Ticket,
-    ticket_path: Path,
-) -> None:
-    with flock(ticket_assignment_lock_path(base)):
-        current = read_ticket(ticket_path)
-        if current.id != ticket.id or current.status != "open":
-            print_error(
-                f"Ticket {ticket.id} changed while it was being pulled; run `kd tk start {ticket.id}` explicitly."
-            )
-            raise typer.Exit(code=1)
-        if current.assignee not in (None, "hand", context.context_id):
-            print_error(f"Ticket {ticket.id} is already assigned to {compact_context_id(current.assignee)}.")
-            raise typer.Exit(code=1)
-
-        previous_binding = read_execution_ticket_context(base, context)
-        if previous_binding:
-            unassign_previous_context_ticket(
-                base,
-                context.context_id,
-                previous_binding["ticket_id"],
-                current.id,
-            )
-
-        current.status = "in_progress"
-        current.assignee = context.context_id
-        write_ticket(current, ticket_path)
-        clear_ticket_execution_contexts(base, current.id)
-
-        location = f"branch:{normalize_branch_name(feature)}"
-        record_execution_ticket_context(base, context, current.id, feature=feature, location=location)
-
-
-@ticket_app.command("pull", help="Select backlog tickets for work on the current branch.")
+@ticket_app.command("pull", help="Select backlog tickets for work.")
 def ticket_pull(
-    ticket_ids: Annotated[list[str], typer.Argument(help="Backlog ticket IDs to select for work.")],
-    start: Annotated[
-        bool,
-        typer.Option("--start", help="Start and bind one pulled ticket to this execution context."),
-    ] = False,
+    ticket_ids: list[str], start: Annotated[bool, typer.Option("--start", help="Also start one ticket.")] = False
 ) -> None:
-    """Select one or more backlog tickets for work on the current branch."""
     base = require_project_root()
-
-    try:
-        feature = resolve_current_run(base)
-    except RuntimeError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from None
-
-    if not ticket_ids:
-        print_error("at least one ticket ID is required")
-        raise typer.Exit(code=1)
-
     if start and len(ticket_ids) != 1:
         print_error("--start requires exactly one ticket ID")
         raise typer.Exit(code=1)
-
-    context = None
-    if start:
-        try:
-            context = resolve_execution_context()
-        except ValueError as exc:
-            print_error(str(exc))
-            raise typer.Exit(code=1) from None
-        if context is None:
-            print_error("No execution context detected. Set KD_CONTEXT before pulling with --start.")
-            raise typer.Exit(code=1)
-
-    dest_dir = branch_root(base, feature) / "tickets"
-    backlog_tickets = backlog_root(base) / "tickets"
-    selected_tickets = {ticket.id: ticket for ticket in list_tickets(dest_dir)}
-
-    # Pass 1: validate all tickets before moving any (backlog-scoped lookup)
-    validated: list[tuple[Ticket, Path]] = []
-    seen_ids: set[str] = set()
-    for tid in ticket_ids:
-        selected = selected_tickets.get(tid)
-        if selected:
-            print_error(f"Ticket {selected.id} is already selected on branch '{normalize_branch_name(feature)}'.")
-            raise typer.Exit(code=1)
-
-        ticket_path = backlog_tickets / f"{tid}.md"
-        if not ticket_path.exists():
-            print_error(f"Ticket not found in backlog: {tid}")
-            raise typer.Exit(code=1)
-
-        ticket = read_ticket(ticket_path)
-        selected = selected_tickets.get(ticket.id)
-        if selected or (dest_dir / ticket_path.name).exists():
-            print_error(f"Ticket {ticket.id} is already selected on branch '{normalize_branch_name(feature)}'.")
-            raise typer.Exit(code=1)
-        if ticket.status == "in_progress":
-            owner = f" by {compact_context_id(ticket.assignee)}" if ticket.assignee else ""
-            print_error(f"Ticket {ticket.id} is already in progress{owner}; refusing to pull active work.")
-            raise typer.Exit(code=1)
-        if start and ticket.status != "open":
-            print_error(f"Ticket {ticket.id} has status '{ticket.status}'; --start requires an open ticket.")
-            raise typer.Exit(code=1)
-        if start and ticket.assignee not in (None, "hand", context.context_id):
-            print_error(f"Ticket {ticket.id} is already assigned to {compact_context_id(ticket.assignee)}.")
-            raise typer.Exit(code=1)
-
-        if ticket.id in seen_ids:
-            continue
-        seen_ids.add(ticket.id)
-        validated.append((ticket, ticket_path))
-
-    # Pass 2: move all validated tickets
-    for ticket, ticket_path in validated:
-        destination = move_ticket(ticket_path, dest_dir)
-        if start:
-            start_pulled_ticket(base, feature, context, ticket, destination)
-            typer.echo(f"Pulled and started {ticket.id} — {ticket.title}")
-        else:
-            typer.echo(f"Pulled {ticket.id} — {ticket.title}")
+    context = calling_context() if start else None
+    with flock(ticket_assignment_lock_path(base)):
+        matches = [resolve_ticket_or_exit(base, tid) for tid in ticket_ids]
+        for match in matches:
+            if match.ticket.status != "backlog":
+                print_error(f"Ticket {match.ticket.id} is not in backlog.")
+                raise typer.Exit(code=1)
+        for match in {m.path: m for m in matches}.values():
+            if start:
+                start_match(base, match, context)
+            else:
+                match.ticket.status = "open"
+                write_ticket(match.ticket, match.path)
+                typer.echo(f"Pulled {match.ticket.id} — {match.ticket.title}")
 
 
 @ticket_app.command("log", help="Append a worklog entry to a ticket.")
@@ -2002,7 +1471,7 @@ def ticket_log(
         author = compact_context_id(context.context_id)
 
     entry = append_worklog_entry(ticket_path, message, author=author)
-    if context and ticket.assignee == context.context_id:
+    if context:
         refresh_execution_context_activity(base, context, ticket.id)
     typer.echo(f"{ticket.id}: {entry}")
 

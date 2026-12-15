@@ -22,15 +22,13 @@ import typer
 from kingdom.lifecycle import EventKind, Host, HostEvent, InvalidHostEvent, normalize_host_event
 from kingdom.state import (
     ExecutionContext,
-    clear_ticket_execution_contexts,
+    ProjectRootNotFoundError,
     compact_context_id,
-    find_project_root,
     finish_execution_context,
     flock,
-    normalize_branch_name,
+    project_checkout,
     read_execution_ticket_context,
     record_execution_ticket_context,
-    resolve_current_run,
     resolve_execution_context,
     ticket_assignment_lock_path,
     write_json,
@@ -38,6 +36,7 @@ from kingdom.state import (
 from kingdom.ticket import (
     AmbiguousTicketMatch,
     append_worklog_entry,
+    bound_ticket,
     find_ticket,
     write_ticket,
 )
@@ -74,7 +73,7 @@ CLAUDE_ENV_FILE_ENV = "CLAUDE_ENV_FILE"
 
 def runtime_dir(project_dir: str | None = None) -> Path:
     """Return the .kd/runtime directory, creating it if needed."""
-    base = Path(project_dir) if project_dir else Path(".")
+    base = hook_project_root(project_dir)
     d = base / ".kd" / "runtime"
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -126,12 +125,8 @@ def checkpoint_context(event: HostEvent) -> tuple[Path, ExecutionContext, dict] 
     binding = read_execution_ticket_context(base, context)
     if binding is None:
         return None
-    feature = binding.get("feature")
-    ticket_id = binding.get("ticket_id")
-    if not isinstance(feature, str) or not isinstance(ticket_id, str):
-        return None
-    result = find_ticket(base, ticket_id, branch=feature)
-    if result is None or result.ticket.status != "in_progress":
+    result = bound_ticket(base, binding)
+    if result is None:
         return None
     binding = dict(binding)
     binding["ticket_path"] = str(result.path.resolve())
@@ -233,7 +228,7 @@ def checkpoint_completed_by_event(base: Path, event: HostEvent, checkpoint: dict
 def is_ticket_markdown_path(file_path: str, project_dir: str | None) -> bool:
     path = Path(file_path)
     if not path.is_absolute():
-        base = Path(project_dir) if project_dir else Path(".")
+        base = hook_project_root(project_dir)
         path = base / path
 
     path = path.resolve(strict=False)
@@ -246,30 +241,23 @@ def is_ticket_markdown_event(event: HostEvent) -> bool:
 
 
 def hook_project_root(project_dir: str | None) -> Path:
-    fallback = Path(project_dir) if project_dir else Path(".")
+    cwd = Path(project_dir or ".")
     try:
-        return find_project_root(fallback)
-    except ValueError:
-        return fallback
+        return project_checkout(cwd)
+    except ProjectRootNotFoundError:
+        return cwd
 
 
 def find_stop_ticket_id(project_dir: str | None, session_id: str, host: str = "claude") -> str | None:
     base = hook_project_root(project_dir)
-    context = resolve_execution_context(session_id=session_id, host=host, cwd=Path(project_dir or "."))
+    context = resolve_execution_context(
+        session_id=session_id, host=host, cwd=Path(project_dir or "."), prefer_session_id=True
+    )
     if context is not None:
         binding = read_execution_ticket_context(base, context)
-        if binding:
-            try:
-                current_feature = normalize_branch_name(resolve_current_run(base))
-            except (RuntimeError, ValueError):
-                current_feature = None
-            feature = binding.get("feature")
-            ticket_id = binding.get("ticket_id")
-            if current_feature and feature == current_feature and isinstance(ticket_id, str):
-                result = find_ticket(base, ticket_id, branch=feature)
-                if result and result.ticket.status == "in_progress" and result.ticket.assignee == context.context_id:
-                    return ticket_id
-
+        result = bound_ticket(base, binding)
+        if result:
+            return result.ticket.id
     return None
 
 
@@ -309,22 +297,8 @@ def subagent_context_output(event: HostEvent, message: str) -> str:
     )
 
 
-def unassign_previous_child_ticket(base: Path, child: ExecutionContext, next_ticket_id: str) -> None:
-    binding = read_execution_ticket_context(base, child)
-    if binding is None or binding.get("ticket_id") == next_ticket_id:
-        return
-    previous_ticket_id = binding["ticket_id"]
-    feature = binding.get("feature")
-    result = find_ticket(base, previous_ticket_id, branch=feature if isinstance(feature, str) else None)
-    if result is None or result.ticket.assignee != child.context_id:
-        return
-    result.ticket.assignee = None
-    write_ticket(result.ticket, result.path)
-
-
 def assign_explicit_subagent_ticket(
     base: Path,
-    feature: str,
     event: HostEvent,
     child: ExecutionContext,
 ) -> str | None:
@@ -332,7 +306,7 @@ def assign_explicit_subagent_ticket(
         return None
     with flock(ticket_assignment_lock_path(base)):
         try:
-            result = find_ticket(base, event.ticket_hint, branch=feature)
+            result = find_ticket(base, event.ticket_hint)
         except AmbiguousTicketMatch:
             return f"Kingdom could not resolve explicit ticket {event.ticket_hint}; run kd tk start <id>."
         if result is None:
@@ -341,20 +315,13 @@ def assign_explicit_subagent_ticket(
         ticket = result.ticket
         if ticket.status not in {"open", "in_progress"}:
             return f"Kingdom ticket {ticket.id} is {ticket.status}; run kd tk start <id> for another ticket."
-        if ticket.assignee and ticket.assignee != child.context_id:
-            return f"Kingdom ticket {ticket.id} already has an owner; run kd tk start <id> explicitly if reassignment is intended."
-
-        unassign_previous_child_ticket(base, child, ticket.id)
-        ticket.status = "in_progress"
-        ticket.assignee = child.context_id
-        write_ticket(ticket, result.path)
-        clear_ticket_execution_contexts(base, ticket.id)
-
+        if ticket.status == "open":
+            ticket.status = "in_progress"
+            write_ticket(ticket, result.path)
         record_execution_ticket_context(
             base,
             child,
             ticket.id,
-            feature=feature,
             location=result.location,
         )
     return (
@@ -398,21 +365,9 @@ def reactivate_resumed_context(base: Path, event: HostEvent) -> None:
         binding = read_execution_ticket_context(base, context)
         if binding is None or binding.get("active") is not False:
             return
-        feature = binding.get("feature")
-        ticket_id = binding.get("ticket_id")
-        if not isinstance(feature, str) or not isinstance(ticket_id, str):
-            return
-        result = find_ticket(base, ticket_id, branch=feature)
-        if result is None or result.ticket.status != "in_progress" or result.ticket.assignee != context.context_id:
-            return
-        location = binding.get("location")
-        record_execution_ticket_context(
-            base,
-            context,
-            ticket_id,
-            feature=feature,
-            location=location if isinstance(location, str) else None,
-        )
+        result = bound_ticket(base, binding)
+        if result:
+            record_execution_ticket_context(base, context, result.ticket.id, location=result.location)
 
 
 def handle_session_start(event: HostEvent) -> str:
@@ -492,32 +447,22 @@ def handle_subagent_start(event: HostEvent) -> str:
         )
 
     base = hook_project_root(str(event.cwd))
-    try:
-        feature = resolve_current_run(base)
-    except (RuntimeError, ValueError):
-        return subagent_context_output(
-            event,
-            "Kingdom has no active feature here; run kd start before binding a ticket.",
-        )
-
-    explicit_message = assign_explicit_subagent_ticket(base, feature, event, child)
+    explicit_message = assign_explicit_subagent_ticket(base, event, child)
     if explicit_message:
         return subagent_context_output(event, explicit_message)
 
     with flock(ticket_assignment_lock_path(base)):
         parent_binding = read_execution_ticket_context(base, parent)
-        if parent_binding is None or parent_binding.get("feature") != normalize_branch_name(feature):
+        if not parent_binding or not bound_ticket(base, parent_binding):
             return subagent_context_output(
                 event, "Kingdom found no exact parent ticket to inherit; run kd tk start <id> explicitly."
             )
 
         ticket_id = parent_binding["ticket_id"]
-        unassign_previous_child_ticket(base, child, ticket_id)
         record_execution_ticket_context(
             base,
             child,
             ticket_id,
-            feature=feature,
             location=parent_binding.get("location"),
         )
     return subagent_context_output(
@@ -534,21 +479,17 @@ def handle_subagent_stop(event: HostEvent) -> str:
 
     base = hook_project_root(str(event.cwd))
     binding = read_execution_ticket_context(base, child)
-    if binding:
-        feature = binding.get("feature")
-        ticket_id = binding.get("ticket_id")
-        if isinstance(feature, str) and isinstance(ticket_id, str):
-            result = find_ticket(base, ticket_id, branch=feature)
-            if result:
-                agent_type = child.agent_type or "worker"
-                append_worklog_entry(
-                    result.path,
-                    (
-                        f"Native subagent {agent_type} completed; handoff returned to owning session "
-                        f"{compact_context_id(parent.context_id)}."
-                    ),
-                    author=compact_context_id(child.context_id),
-                )
+    result = bound_ticket(base, binding)
+    if result:
+        agent_type = child.agent_type or "worker"
+        append_worklog_entry(
+            result.path,
+            (
+                f"Native subagent {agent_type} completed; handoff returned to owning session "
+                f"{compact_context_id(parent.context_id)}."
+            ),
+            author=compact_context_id(child.context_id),
+        )
     finish_execution_context(base, child)
     return ""
 

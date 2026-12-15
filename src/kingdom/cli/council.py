@@ -22,7 +22,7 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from kingdom.council import create_council
 from kingdom.session import get_current_thread, set_current_thread
-from kingdom.state import logs_root, resolve_current_run
+from kingdom.state import logs_root, read_execution_ticket_context, resolve_execution_context
 
 from .display import error_console, print_error
 from .helpers import require_project_root, verbose_echo
@@ -135,13 +135,13 @@ def resolve_council_thread_location(
         resolve_thread_globally,
     )
 
-    # Case 1: explicit thread_id — try current branch first, then global search
+    # Case 1: explicit thread_id — try project threads first, then global search
     if thread_id is not None:
         try:
             meta = resolve_thread(base, feature, thread_id, pattern="council")
             return ThreadLocation(meta=meta, branch=feature, archived=False)
         except AmbiguousThreadMatch as exc:
-            # Ambiguous on current branch — show topics and exit
+            # Ambiguous in project — show topics and exit
             print_error(f"'{thread_id}' matches multiple threads:")
             for m in exc.matches:
                 topic = topic_for_thread(base, feature, m.id)
@@ -164,7 +164,7 @@ def resolve_council_thread_location(
             error_console.print(f"\nBe more specific, e.g.: kd council {command} {exc.matches[0].id}")
             raise typer.Exit(code=1) from None
         except ThreadNotFoundError as exc:
-            # Show error with available threads — prefer current branch for topics
+            # Show error with available threads — prefer project threads for topics
             print_error(f"Thread not found: {thread_id}")
             available = exc.available
             if available:
@@ -192,7 +192,7 @@ def resolve_council_thread_location(
             return ThreadLocation(meta=meta, branch=feature, archived=False)
         # Stale pointer — fall through
 
-    # Case 3: most recent council thread on current branch
+    # Case 3: most recent council thread in project
     threads = list_threads(base, feature)
     council_threads = [t for t in threads if t.pattern == "council"]
     if council_threads:
@@ -252,11 +252,7 @@ def council_ask(
     from kingdom.thread import add_message, create_thread, thread_dir
 
     base = require_project_root()
-    try:
-        feature = resolve_current_run(base)
-    except RuntimeError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from None
+    feature = ""
 
     console = Console()
 
@@ -264,14 +260,13 @@ def council_ask(
     timeout = c.timeout
 
     verbose_echo(f"base: {base}")
-    verbose_echo(f"branch: {feature}")
     verbose_echo(f"members: {', '.join(m.name for m in c.members)}")
     verbose_echo(f"timeout: {timeout}s")
     verbose_echo(f"logs: {logs_root(base, feature)}")
 
     # Parse @mentions from prompt (kin-09c9), ignoring content inside code blocks
     available_names = {m.name for m in c.members}
-    if not to:
+    if not to and phase != "review":
         prompt_without_code = re.sub(r"```[\s\S]*?```", "", prompt)
         mentions = re.findall(r"(?<!\w)@(\w+)", prompt_without_code)
         if mentions:
@@ -306,7 +301,7 @@ def council_ask(
     if continue_thread:
         # --continue: reuse existing thread, error if none exists
         if current is None or not thread_dir(base, feature, current).exists():
-            print_error("No active council thread on this branch. Drop --continue to start a new one.")
+            print_error("No active council thread for this session. Drop --continue to start a new one.")
             raise typer.Exit(code=1)
         thread_id = current
         start_new = False
@@ -473,6 +468,9 @@ def detect_base_branch() -> str:
 
 @council_app.command("review", help="Ask the council to review code changes.")
 def council_review(
+    ticket_id: Annotated[
+        str | None, typer.Option("--ticket", help="Ticket to review against. Defaults to this Hand's current ticket.")
+    ] = None,
     base_branch: Annotated[str | None, typer.Option("--base", "-b", help="Base branch to diff against.")] = None,
     to: Annotated[str | None, typer.Option("--to", help="Send to a specific member only.")] = None,
     async_mode: Annotated[
@@ -485,11 +483,16 @@ def council_review(
 ) -> None:
     """Generate a changed-files summary and ask the council to review it."""
     base = require_project_root()
-    try:
-        feature = resolve_current_run(base)  # Validate active session
-    except RuntimeError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from None
+    from kingdom.cli.helpers import resolve_ticket_or_exit
+    from kingdom.council.review import build_review_prompt
+    from kingdom.ticket import bound_ticket
+
+    if ticket_id:
+        match = resolve_ticket_or_exit(base, ticket_id)
+    else:
+        context = resolve_execution_context()
+        binding = read_execution_ticket_context(base, context) if context else None
+        match = bound_ticket(base, binding) if binding and binding.get("active") is not False else None
 
     if base_branch is None:
         base_branch = detect_base_branch()
@@ -556,40 +559,19 @@ def council_review(
     )
     current_branch = branch_result.stdout.strip()
 
-    # Look up current ticket for context (optional — works without one)
-    ticket_title = ""
-    ticket_body = ""
-    ticket_path_str = ""
-    worklog = ""
-    try:
-        from kingdom.harness import extract_worklog
-        from kingdom.state import tickets_root
-        from kingdom.ticket import list_tickets, read_ticket
-
-        tdir = tickets_root(base, feature)
-        in_progress = [t for t in list_tickets(tdir) if t.status == "in_progress"]
-        if in_progress:
-            tp = tdir / f"{in_progress[0].id}.md"
-            ticket = read_ticket(tp)
-            ticket_title = ticket.title
-            ticket_body = ticket.body
-            ticket_path_str = str(tp)
-            worklog = extract_worklog(tp)
-    except Exception:
-        pass  # No ticket context — that's fine
-
-    # Build the review prompt — shared with harness council review
-    from kingdom.harness import build_review_prompt
-
+    typer.echo(
+        f"Reviewing with ticket {match.ticket.id} — {match.ticket.title}"
+        if match
+        else "Reviewing the diff without a ticket."
+    )
     review_prompt = build_review_prompt(
         changed_files=stat_output,
         base_branch=base_branch,
         branch=current_branch,
         commits=commits,
-        ticket_title=ticket_title,
-        ticket_body=ticket_body,
-        ticket_path=ticket_path_str,
-        worklog=worklog,
+        ticket_title=match.ticket.title if match else "",
+        ticket_body=match.ticket.body if match else "",
+        ticket_path=str(match.path) if match else "",
         include_worktree=True,
     )
 
@@ -612,7 +594,7 @@ def council_reset(
 ) -> None:
     """Clear council member sessions. Use --member to reset a single member."""
     base = require_project_root()
-    feature = resolve_current_run(base)
+    feature = ""
 
     c = create_council(base, feature)
 
@@ -688,7 +670,7 @@ def council_show(
     from kingdom.thread import list_messages_from_dir, thread_dir_for_location
 
     base = require_project_root()
-    feature = resolve_current_run(base)
+    feature = ""
     console = Console()
 
     # Resolve via archive-aware location lookup
@@ -769,11 +751,7 @@ def council_list(
     )
 
     base = require_project_root()
-    try:
-        feature = resolve_current_run(base)
-    except RuntimeError as exc:
-        print_error(str(exc))
-        raise typer.Exit(code=1) from None
+    feature = ""
     current = get_current_thread(base, feature)
     console = Console()
 
@@ -841,7 +819,7 @@ def council_list(
             if loc.archived:
                 branch_label = f"  [yellow]\\[archived — {loc.branch}][/yellow]"
             else:
-                branch_label = f"  [dim]\\[{loc.branch}][/dim]"
+                branch_label = f"  [dim]\\[{loc.branch or 'project'}][/dim]"
 
             count_str = f"[dim]{msg_count} msg{'s' if msg_count != 1 else ''}[/dim]"
             console.print(f"[bold]{t.id}[/bold]  [dim]{created}[/dim]  {count_str}{branch_label}{marker}")
@@ -849,7 +827,7 @@ def council_list(
                 console.print(f"  {topic}")
             console.print()
     else:
-        # Default: current branch only
+        # Default: project threads only
         threads = list_threads(base, feature)
         council_threads = [t for t in threads if t.pattern == "council"]
 
@@ -935,7 +913,7 @@ def council_status(
     from kingdom.thread import list_threads, thread_response_status
 
     base = require_project_root()
-    feature = resolve_current_run(base)
+    feature = ""
 
     def thread_status_to_dict(ts: ThreadStatus) -> dict:
         members = {}
@@ -1066,7 +1044,7 @@ def watch_thread(
     from kingdom.tui.poll import tail_stream_file
 
     base = require_project_root()
-    feature = resolve_current_run(base)
+    feature = ""
     console = Console()
 
     # Resolve thread_id
@@ -1243,7 +1221,7 @@ def council_retry(
     from kingdom.thread import MEMBER_RESPONDED, get_thread, list_messages, thread_response_status
 
     base = require_project_root()
-    feature = resolve_current_run(base)
+    feature = ""
     console = Console()
 
     # Resolve thread_id
@@ -1368,7 +1346,7 @@ def council_chat(
     from kingdom.thread import create_thread
 
     base = require_project_root()
-    feature = resolve_current_run(base)
+    feature = ""
     cfg = load_config(base)
 
     if thread_id:
@@ -1392,7 +1370,9 @@ def council_chat(
                 print_turn(console, turn_msgs, i + 1, len(turns))
             return
         tid = loc.meta.id
-        set_current_thread(base, feature, tid)
+        feature = loc.branch
+        if not feature:
+            set_current_thread(base, feature, tid)
     else:
         # Default: new thread (same as ask)
         tid = f"council-{secrets.token_hex(2)}"

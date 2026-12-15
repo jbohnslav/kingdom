@@ -44,25 +44,13 @@ pinned Codex models and effort levels against the account-visible model catalog.
       "model": "gpt-5.6-sol",
       "effort": "high"
     },
-    "codex_peasant": {
-      "backend": "codex",
-      "model": "gpt-5.6-terra",
-      "effort": "medium"
-    },
-    "claude_lord": {
-      "backend": "claude_code",
-      "model": "claude-sonnet-5",
-      "effort": "high"
-    },
     "cursor": {
       "backend": "cursor"
     }
   },
   "prompts": {
     "council": "Default council system prompt for all agents.",
-    "design": "Default design phase prompt.",
-    "review": "Default review prompt.",
-    "peasant": "Default peasant worker prompt."
+    "review": "Default review prompt."
   },
   "council": {
     "members": ["claude", "codex"],
@@ -79,67 +67,12 @@ pinned Codex models and effort levels against the account-visible model catalog.
       "mode": "natural",
       "auto_rounds": 1
     }
-  },
-  "peasant": {
-    "agent": "codex_peasant",
-    "max_iterations": 50
-  },
-  "lord": {
-    "agent": "claude_lord",
-    "max_cycles": 200
   }
 }
 ```
 
-Model availability is provider- and account-specific. The example shows a
-quality-oriented council/review pair, a balanced worker, and a stronger
-supervisor; use unpinned agents when those exact models are unavailable.
-
-## Role-specific agents
-
-Use separate named agents when council, review, peasant, and lord roles need
-different cost or capability profiles:
-
-```json
-{
-  "agents": {
-    "claude_council": {
-      "backend": "claude_code",
-      "model": "opus",
-      "effort": "high"
-    },
-    "codex_council": {
-      "backend": "codex",
-      "model": "gpt-5.6-sol",
-      "effort": "high"
-    },
-    "codex_peasant": {
-      "backend": "codex",
-      "model": "gpt-5.6-terra",
-      "effort": "medium"
-    },
-    "claude_lord": {
-      "backend": "claude_code",
-      "model": "claude-sonnet-5",
-      "effort": "high"
-    }
-  },
-  "council": {
-    "members": ["claude_council", "codex_council"],
-    "review_members": ["claude_council", "codex_council"]
-  },
-  "peasant": {
-    "agent": "codex_peasant"
-  },
-  "lord": {
-    "agent": "claude_lord"
-  }
-}
-```
-
-Use GPT-5.6 Luna for tightly scoped, cost-sensitive workers. Keep `ultra` opt-in:
-it enables Codex subagent delegation, which is usually redundant inside
-Kingdom's own multi-agent workflows.
+Use separate `members` and `review_members` lists to choose reviewers.
+Omit model names to use each provider's default.
 
 ## Top-level keys
 
@@ -148,8 +81,6 @@ Kingdom's own multi-agent workflows.
 | `agents` | object | Agent definitions (keyed by name) |
 | `prompts` | object | Default per-phase prompts for all agents |
 | `council` | object | Council composition and behavior |
-| `peasant` | object | Peasant worker settings |
-| `lord` | object | Epic supervisor settings |
 
 No other top-level keys are allowed.
 
@@ -180,7 +111,7 @@ for this setting.
 Per-phase prompt overrides for a specific agent. These take priority over the
 global `prompts` section.
 
-Valid phases: `council`, `design`, `review`, `peasant`.
+The supported phases are `council` and `review`.
 
 ## `prompts`
 
@@ -189,9 +120,7 @@ Default prompts applied to all agents when no per-agent override exists.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `council` | string | `""` | System prompt for council queries |
-| `design` | string | `""` | System prompt for design phase |
 | `review` | string | `""` | System prompt for code review |
-| `peasant` | string | `""` | System prompt for peasant workers |
 
 ## `council`
 
@@ -212,23 +141,3 @@ Council members must reference agents defined in the `agents` section.
 (`-1` = automatic, `0` = disabled, or a positive count). `council.chat`
 accepts `mode` (`natural`, `round_robin`, `manual`, or `broadcast`) and a
 non-negative `auto_rounds` count.
-
-## `peasant`
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `agent` | string | `"claude"` | Which agent runs peasant tasks |
-| `max_iterations` | integer | `50` | Max agent turns per task (must be > 0) |
-
-The peasant agent must reference an agent defined in the `agents` section.
-
-## `lord`
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `agent` | string | peasant agent | Which agent supervises epic execution |
-| `max_cycles` | integer | `200` | Maximum supervisor cycles (must be > 0) |
-
-The lord agent must reference an agent defined in the `agents` section. Prefer
-a stronger supervisor than the default peasant for multi-ticket epics; mistakes
-at this layer affect every delegated task.

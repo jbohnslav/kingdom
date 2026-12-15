@@ -7,14 +7,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click import unstyle
+from legacy import ensure_branch_layout, set_current_run
 from typer.testing import CliRunner
 
 import kingdom.cli.display as display_mod
 from kingdom.cli import app
 from kingdom.cli.config import AgentRuntimeCheck
 from kingdom.cli.helpers import verbose_echo
-from kingdom.cli.peasant import launch_work_tmux
-from kingdom.state import ensure_base_layout, ensure_branch_layout, set_current_run
+from kingdom.state import ensure_base_layout
 
 runner = CliRunner()
 
@@ -44,12 +44,12 @@ class TestCliWiring:
         """All expected sub-apps are reachable from the top-level app."""
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
-        for cmd in ("council", "peasant", "config", "lord", "plugin", "ticket", "update"):
+        for cmd in ("council", "config", "plugin", "ticket", "update"):
             assert cmd in result.output, f"{cmd} not in --help output"
 
         assert "│ design " not in result.output
         assert "│ hook " not in result.output
-        for hidden_command in ("design", "hook", "tk"):
+        for hidden_command in ("hook", "tk"):
             hidden_result = runner.invoke(app, [hidden_command, "--help"])
             assert hidden_result.exit_code == 0
 
@@ -57,8 +57,6 @@ class TestCliWiring:
         for command in (
             ["council", "--help"],
             ["council", "chat", "--help"],
-            ["peasant", "--help"],
-            ["lord", "--help"],
             ["tk", "pull", "--help"],
         ):
             result = runner.invoke(app, command)
@@ -70,16 +68,11 @@ class TestCliWiring:
         normalized = " ".join(output.split())
 
         assert result.exit_code == 0
-        assert "create/find" in output
-        assert "pull/start" in output
-        assert "log/close" in output
-        assert "kd status --check" in output
-        assert "read-only readiness gate" in normalized
-        assert "epics" in output
-        assert "Concurrent example:" in output
-        assert "kd tk current" in output
-        assert "Power tools:" in output
-        assert "Design docs are optional" in output
+        assert "kd tk create" in normalized
+        assert "kd tk start" in normalized
+        assert "kd status" in normalized
+        for command in ("start", "design", "lord", "peasant"):
+            assert runner.invoke(app, [command, "--help"]).exit_code != 0
 
     def test_version_option_matches_package_metadata(self) -> None:
         manifest = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text())
@@ -360,7 +353,7 @@ def test_doctor_json_invalid_config(tmp_path) -> None:
     """Test doctor JSON output with invalid config is still valid JSON."""
     kd_dir = tmp_path / ".kd"
     kd_dir.mkdir()
-    (kd_dir / "config.json").write_text('{"peasant": {"agent": "nonexistent"}}')
+    (kd_dir / "config.json").write_text('{"council": {"members": ["nonexistent"]}}')
 
     with (
         patch("kingdom.config.state_root", return_value=kd_dir),
@@ -407,7 +400,7 @@ def test_config_show_defaults(tmp_path) -> None:
         for line in lines:
             assert "default" in line
         # Spot-check a few known defaults
-        assert any("peasant.agent" in ln and "claude" in ln for ln in lines)
+        assert "peasant" not in result.output
         assert any("council.timeout" in ln and "600" in ln for ln in lines)
 
 
@@ -435,7 +428,6 @@ def test_config_show_with_overrides(tmp_path) -> None:
 
     with (
         patch("kingdom.config.state_root", return_value=kd_dir),
-        patch("kingdom.cli.state_root", return_value=kd_dir),
     ):
         result = runner.invoke(app, ["config", "show"])
         assert result.exit_code == 0
@@ -572,95 +564,6 @@ class TestVerboseFlag:
         verbose_echo("should not crash")
 
 
-class TestPeasantWatch:
-    """Tests for the kd peasant watch command."""
-
-    def test_watch_exits_on_terminal_status(self, tmp_path) -> None:
-        """Watch exits when peasant reaches a terminal status."""
-        from kingdom.session import AgentState
-
-        # Create a ticket with a worklog
-        ticket_path = tmp_path / "ticket.md"
-        ticket_path.write_text(
-            "---\nid: t1\nstatus: in_progress\n---\n# Test\n\n## Worklog\n\n- [12:00] — Started\n",
-            encoding="utf-8",
-        )
-
-        mock_ctx = MagicMock()
-        mock_ctx.base = tmp_path
-        mock_ctx.feature = "test"
-        mock_ctx.full_ticket_id = "t1"
-        mock_ctx.ticket_path = ticket_path
-
-        mock_state = AgentState(name="peasant-t1", status="done")
-
-        with (
-            patch("kingdom.cli.peasant.resolve_peasant_context", return_value=mock_ctx),
-            patch("kingdom.session.get_agent_state", return_value=mock_state),
-            patch("kingdom.harness.extract_worklog", return_value="- [12:00] — Started"),
-        ):
-            result = runner.invoke(app, ["peasant", "watch", "t1"])
-
-        assert result.exit_code == 0
-        assert "Started" in result.output
-        assert "DONE: t1" in result.output
-        assert "=" * 40 in result.output
-
-
-class TestPeasantTmux:
-    """Tests for the kd peasant start --tmux flag."""
-
-    def test_tmux_errors_when_not_running(self, tmp_path) -> None:
-        """--tmux should error if tmux is not running."""
-        import pytest
-        from click.exceptions import Exit as ClickExit
-
-        mock_result = MagicMock()
-        mock_result.returncode = 1
-        mock_result.stderr = "no server running"
-
-        with (
-            patch("kingdom.cli.peasant.subprocess.run", return_value=mock_result),
-            pytest.raises(ClickExit),
-        ):
-            launch_work_tmux(
-                base=tmp_path,
-                feature="test",
-                ticket_id="t1",
-                agent="claude",
-                worktree_path=tmp_path,
-                thread_id="t1-work",
-                session_name="peasant-t1",
-            )
-
-    def test_tmux_errors_on_pid_discovery_failure(self, tmp_path) -> None:
-        """--tmux should error if PID discovery fails after window creation."""
-        import pytest
-        from click.exceptions import Exit as ClickExit
-
-        # Three subprocess.run calls: display-message, new-window, list-panes
-        mock_display = MagicMock(returncode=0, stdout="main")
-        mock_new_window = MagicMock(returncode=0, stdout="main:1.0")
-        mock_list_panes = MagicMock(returncode=0, stdout="")  # empty → IndexError
-
-        with (
-            patch(
-                "kingdom.cli.peasant.subprocess.run",
-                side_effect=[mock_display, mock_new_window, mock_list_panes],
-            ),
-            pytest.raises(ClickExit),
-        ):
-            launch_work_tmux(
-                base=tmp_path,
-                feature="test",
-                ticket_id="t1",
-                agent="claude",
-                worktree_path=tmp_path,
-                thread_id="t1-work",
-                session_name="peasant-t1",
-            )
-
-
 class TestProjectRootDiscovery:
     """CLI commands use find_project_root to locate .kd/."""
 
@@ -686,34 +589,6 @@ class TestProjectRootDiscovery:
             result = runner.invoke(app, ["tk", "list"])
         assert result.exit_code == 0
 
-    def test_tk_list_from_manual_worktree_without_kd(self, tmp_path: Path) -> None:
-        """kd tk list can run from a sibling worktree whose checkout lacks .kd/."""
-        import subprocess
-
-        main = tmp_path / "main"
-        manual = tmp_path / "manual"
-        main.mkdir()
-        manual.mkdir()
-        ensure_base_layout(main)
-        ensure_branch_layout(main, "test-branch")
-        set_current_run(main, "test-branch")
-
-        def fake_run(cmd, **kwargs):
-            if cmd == ["git", "rev-parse", "--show-toplevel"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"{manual}\n", stderr="")
-            if cmd == ["git", "worktree", "list", "--porcelain"]:
-                output = f"worktree {main}\nHEAD abc\n\nworktree {manual}\nHEAD def\n"
-                return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
-            raise AssertionError(f"unexpected command: {cmd}")
-
-        with (
-            patch("kingdom.state.Path.cwd", return_value=manual),
-            patch("kingdom.state.subprocess.run", side_effect=fake_run),
-        ):
-            result = runner.invoke(app, ["tk", "list"])
-
-        assert result.exit_code == 0
-
     def test_kd_base_invalid_path_shows_error(self, tmp_path: Path) -> None:
         """KD_BASE set to invalid path produces explicit error with the bad path."""
         bad = tmp_path / "bad-path"
@@ -730,7 +605,7 @@ class TestProjectRootDiscovery:
         with runner.isolated_filesystem():
             result = runner.invoke(app, ["tk", "list"])
         assert result.exit_code == 1
-        assert "kd start" in result.output or ".kd/" in result.output
+        assert "kd tk create" in result.output
 
 
 # ---------------------------------------------------------------------------

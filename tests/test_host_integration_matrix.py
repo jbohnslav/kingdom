@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from legacy import ensure_branch_layout, set_current_run
 from typer.testing import CliRunner
 
 from kingdom.cli import app
@@ -27,11 +28,9 @@ from kingdom.codex_plugin import CODEX_HOOK_EVENTS
 from kingdom.lifecycle import CURSOR_EVENTS, Host, normalize_host_event
 from kingdom.state import (
     branch_root,
-    ensure_branch_layout,
     read_execution_ticket_context,
     record_execution_ticket_context,
     resolve_execution_context,
-    set_current_run,
 )
 from kingdom.ticket import Ticket, read_ticket, write_ticket
 
