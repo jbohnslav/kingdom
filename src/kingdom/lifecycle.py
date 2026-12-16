@@ -24,6 +24,7 @@ class EventKind(StrEnum):
     SUBAGENT_START = "subagent_start"
     SUBAGENT_STOP = "subagent_stop"
     PROMPT_SUBMIT = "prompt_submit"
+    PRE_TOOL_USE = "pre_tool_use"
     POST_TOOL_USE = "post_tool_use"
     STOP = "stop"
 
@@ -46,6 +47,7 @@ class HostEvent:
     trigger: str | None = None
     reason: str | None = None
     tool_name: str | None = None
+    tool_use_id: str | None = None
     file_paths: tuple[str, ...] = ()
     command: str | None = None
     stop_hook_active: bool = False
@@ -137,7 +139,7 @@ def normalized_command(tool_name: str | None, payload: Mapping[str, object]) -> 
 def normalize_host_event(host: Host, payload: Mapping[str, object]) -> HostEvent | None:
     event_name = required_string(payload, "hook_event_name", "hook_event_name")
     event_names = CURSOR_EVENTS if host is Host.CURSOR else COMMON_EVENTS
-    kind = event_names.get(event_name)
+    kind = EventKind.PRE_TOOL_USE if host is Host.CODEX and event_name == "PreToolUse" else event_names.get(event_name)
     if kind is None:
         return None
 
@@ -172,6 +174,7 @@ def normalize_host_event(host: Host, payload: Mapping[str, object]) -> HostEvent
         trigger=optional_string(payload, "trigger"),
         reason=optional_string(payload, "reason"),
         tool_name=tool_name,
+        tool_use_id=optional_string(payload, "tool_use_id"),
         file_paths=normalized_file_paths(tool_name, payload),
         command=normalized_command(tool_name, payload),
         stop_hook_active=payload.get("stop_hook_active") is True,

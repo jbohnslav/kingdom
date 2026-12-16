@@ -192,6 +192,24 @@ def terminal_fallback_identity() -> tuple[str, str] | None:
     return None
 
 
+def codex_call_path(base: Path, call_id: str) -> Path:
+    """Pair a Codex shell call with its hook without storing the command."""
+    digest = hashlib.sha256(call_id.encode()).hexdigest()
+    return runtime_root(base) / f"codex-call-{digest}.json"
+
+
+def codex_call_agent(cwd: Path | None) -> str | None:
+    """Only a matching native shell hook can identify an inherited child."""
+    call_id = os.environ.get("CODEX_TOOL_CALL_ID")
+    if not call_id:
+        return None
+    try:
+        path = codex_call_path(project_checkout(cwd), call_id)
+        return read_json(path)["agent_id"]
+    except (FileNotFoundError, ProjectRootNotFoundError):
+        return None
+
+
 def resolve_execution_context(
     *,
     session_id: str | None = None,
@@ -205,8 +223,12 @@ def resolve_execution_context(
 ) -> ExecutionContext | None:
     explicit_context = os.environ.get("KD_CONTEXT")
     codex_thread = os.environ.get("CODEX_THREAD_ID")
-
-    if session_id and prefer_session_id:
+    if not session_id and codex_thread and not explicit_context and (child := codex_call_agent(cwd)):
+        stable_id = validate_context_identifier("agent_id", child)
+        source = "hook"
+        resolved_host = "codex"
+        role = "subagent"
+    elif session_id and prefer_session_id:
         stable_id = validate_context_identifier("session_id", session_id)
         source = "hook"
         resolved_host = host or os.environ.get("KD_HOST") or "hook"
@@ -280,7 +302,15 @@ def record_execution_ticket_context(
         "last_seen": context.last_seen.isoformat(),
         "active": True,
     }
-    locked_json_update(path, lambda _current: record)
+
+    def update(previous: dict[str, Any]) -> dict[str, Any]:
+        # A shell changing focus doesn't repeat SubagentStart's provenance.
+        if previous.get("parent_agent_id") and not context.parent_agent_id:
+            for key in ("role", "parent_agent_id", "agent_type"):
+                record[key] = previous.get(key)
+        return record
+
+    locked_json_update(path, update)
 
 
 def finish_execution_context(

@@ -1958,3 +1958,27 @@ def test_targeted_followup_completes_for_status_and_watch() -> None:
         assert "complete" in status.output and "claude" not in status.output
         watch = runner.invoke(council_app, ["watch", "--timeout", "1"])
         assert "All members have responded" in watch.output and "claude" not in watch.output
+
+
+def test_existing_reviews_use_ticket_or_branch_in_lists_and_suggestions() -> None:
+    from kingdom.council.review import build_review_prompt
+    from kingdom.thread import add_message, create_thread
+
+    with runner.isolated_filesystem():
+        base = Path.cwd()
+        setup_project(base)
+        for name, title in [("a", "Fix search"), ("b", "")]:
+            tid = f"council-{name}"
+            create_thread(base, tid, ["king", "codex"], "council", phase="review")
+            prompt = build_review_prompt(
+                changed_files="index.py", ticket_title=title, branch="work/index", base_branch="main"
+            )
+            add_message(thread_dir(base, tid), from_="king", to="all", body=prompt)
+        for flags in ([], ["--all"], ["--json"], ["--all", "--json"]):
+            result = runner.invoke(council_app, ["list", *flags])
+            assert result.exit_code == 0, result.output
+            assert "Fix search" in result.output and "work/index" in result.output
+            assert "Code Review Request" not in result.output
+        result = runner.invoke(council_app, ["retry", "council"])
+        assert result.exit_code == 1
+        assert "Fix search" in result.output and "work/index" in result.output

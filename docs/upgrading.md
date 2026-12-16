@@ -35,6 +35,13 @@ documents, sessions and worktrees are left alone. Old worker settings are
 ignored. Council chat, ask and review remain available. Use
 `kd council list --all` to find older conversations.
 
+For Codex subagent isolation, refresh the Kingdom plugin with `kd update`
+and review the new Bash `PreToolUse` hook in a fresh Codex session.
+When a child inherits its parent's thread ID, Kingdom matches the shell
+call to the child ID supplied by the hook. The temporary record contains
+only that ID and is removed after the call. If your host supplies neither
+a distinct thread nor matching hooks, set a separate `KD_CONTEXT` per Hand.
+
 `kd tk assign` and `kd tk unassign` are retired. Old assignee fields remain
 in Markdown. Use `kd tk start <id>` to record your focus and `kd status`
 to see which sessions are working on each ticket.

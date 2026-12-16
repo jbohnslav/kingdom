@@ -150,3 +150,41 @@ def test_pruned_stale_terminal_binding_cannot_resurrect() -> None:
         with patch.dict(os.environ, environment, clear=True):
             current = runner.invoke(ticket_app, ["current", "--id"])
         assert current.exit_code == 1
+
+
+def test_codex_children_using_parent_thread_keep_independent_focus() -> None:
+    with runner.isolated_filesystem(), patch.dict(os.environ, {"CODEX_THREAD_ID": "parent"}, clear=True):
+        base = Path.cwd()
+        setup_project(base, ["root", "left", "right"])
+
+        def hook(event: str, child: str, **fields: str) -> None:
+            payload = dict(hook_event_name=event, session_id="parent", cwd=str(base), agent_id=child, **fields)
+            result = runner.invoke(app, ["hook", "run", "--host", "codex"], input=json.dumps(payload))
+            assert result.exit_code == 0 and "diagnostic" not in result.output, result.output
+
+        def kd(*args: str, call: str = "parent-call") -> str:
+            result = runner.invoke(app, args, env={"CODEX_TOOL_CALL_ID": call})
+            assert result.exit_code == 0, result.output
+            return result.output.strip()
+
+        kd("tk", "start", "root")
+        for name in ("left", "right"):
+            hook("SubagentStart", name, agent_type="worker")
+            hook("PreToolUse", name, tool_use_id=f"call-{name}", tool_name="Bash")
+
+        for name in ("right", "left"):
+            assert kd("tk", "current", "--id", call=f"call-{name}") == "root"
+            kd("tk", "start", name, call=f"call-{name}")
+        assert kd("tk", "current", "--id") == "root"
+        contexts = {c["ticket_id"]: c for c in json.loads(kd("status", "--json"))["contexts"]}
+        assert set(contexts) == {"root", "left", "right"}
+        for name in ("left", "right"):
+            assert contexts[name]["parent_agent_id"] == contexts["root"]["context_id"]
+            assert contexts[name]["role"] == "subagent"
+            assert kd("tk", "current", "--id", call=f"call-{name}") == name
+            hook("PostToolUse", name, tool_use_id=f"call-{name}", tool_name="Bash")
+            hook("SubagentStop", name)
+
+        assert not list((base / ".kd/runtime").glob("codex-call-*.json"))
+        assert kd("tk", "current", "--id") == "root"
+        assert [c["ticket_id"] for c in json.loads(kd("status", "--json"))["contexts"]] == ["root"]

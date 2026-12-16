@@ -23,6 +23,7 @@ from kingdom.lifecycle import EventKind, Host, HostEvent, InvalidHostEvent, norm
 from kingdom.state import (
     ExecutionContext,
     ProjectRootNotFoundError,
+    codex_call_path,
     compact_context_id,
     finish_execution_context,
     flock,
@@ -504,10 +505,10 @@ def handle_user_prompt_submit(event: HostEvent) -> str:
     sf = state_file_for(project_dir, session_id, event.host.value)
     write_turn_state(sf, fresh_turn_state())
 
-    # TTL cleanup: remove stale turn-state files.
+    # Also remove abandoned call records when a shell never emitted PostToolUse.
     cutoff = time.time() - STALE_TTL_SECONDS
     rd = runtime_dir(project_dir)
-    for f in rd.glob("turn-*.json"):
+    for f in (*rd.glob("turn-*.json"), *rd.glob("codex-call-*.json")):
         try:
             if f.stat().st_mtime < cutoff:
                 f.unlink()
@@ -528,11 +529,25 @@ def handle_user_prompt_submit(event: HostEvent) -> str:
     )
 
 
+def handle_pre_tool_use(event: HostEvent) -> str:
+    """Make this shell call's native Codex identity available to kd."""
+    if not event.agent_id or not event.tool_use_id or event.tool_name != "Bash":
+        return ""
+    base = hook_project_root(str(event.cwd))
+    if (base / ".kd").is_dir():
+        path = codex_call_path(base, event.tool_use_id)
+        path.parent.mkdir(exist_ok=True)
+        write_json(path, {"agent_id": event.agent_id})
+    return ""
+
+
 def handle_post_tool_use(event: HostEvent) -> str:
     project_dir = str(event.cwd)
     session_id = event.session_id
 
     base = hook_project_root(project_dir)
+    if event.host is Host.CODEX and event.tool_use_id:
+        codex_call_path(base, event.tool_use_id).unlink(missing_ok=True)
     checkpoint_path = checkpoint_state_file(base, event.host.value, event.session_id)
     checkpoint = read_turn_state(checkpoint_path)
     if checkpoint and checkpoint_completed_by_event(base, event, checkpoint):
@@ -601,6 +616,7 @@ HANDLERS = {
     EventKind.SUBAGENT_START: handle_subagent_start,
     EventKind.SUBAGENT_STOP: handle_subagent_stop,
     EventKind.PROMPT_SUBMIT: handle_user_prompt_submit,
+    EventKind.PRE_TOOL_USE: handle_pre_tool_use,
     EventKind.POST_TOOL_USE: handle_post_tool_use,
     EventKind.STOP: handle_stop,
 }

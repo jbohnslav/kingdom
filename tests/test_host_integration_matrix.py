@@ -51,6 +51,7 @@ EXPECTED_EVENT_NAMES = {
         "Stop",
     },
     "codex": {
+        "PreToolUse",
         "SessionStart",
         "SessionEnd",
         "PreCompact",

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
 if TYPE_CHECKING:
-    from kingdom.thread import ThreadLocation, ThreadStatus
+    from kingdom.thread import Message, ThreadLocation, ThreadStatus
 
 import click
 import typer
@@ -86,21 +86,27 @@ def resolve_council_thread_location(base: Path, thread_id: str | None, *, comman
     raise typer.Exit(code=1)
 
 
+def thread_topic(messages: list[Message]) -> str:
+    """Summarize the first question, including existing generated review prompts."""
+    first = next((msg for msg in messages if msg.from_ == "king"), None)
+    if not first:
+        return ""
+    title, _, body = first.body.strip().partition("\n")
+    if title == "## Code Review Request":
+        subject = body.lstrip().partition("\n")[0]
+        if subject.startswith(("**Ticket:** ", "**Branch:** ", "**Base:** ")):
+            title = "Review · " + subject.partition("** ")[2].strip()
+    return title[:72] + ("…" if len(title) > 72 else "")
+
+
 def topic_for_thread(base: Path, thread_id: str) -> str:
-    """Return the first king message body (truncated) as a topic summary, or empty string."""
+    """Look up a topic for thread suggestions."""
     from kingdom.thread import list_messages
 
     try:
-        messages = list_messages(thread_dir(base, thread_id))
+        return thread_topic(list_messages(thread_dir(base, thread_id)))
     except FileNotFoundError:
         return ""
-    for msg in messages:
-        if msg.from_ == "king":
-            first_line = msg.body.strip().split("\n", 1)[0]
-            if len(first_line) > 60:
-                return first_line[:60] + "..."
-            return first_line
-    return ""
 
 
 @council_app.command("ask", help="Query council members.")
@@ -575,9 +581,7 @@ def council_list(
         t = loc.meta
         tdir = thread_dir_for_location(base, loc)
         messages = list_messages(tdir)
-        first = next((msg for msg in messages if msg.from_ == "king"), None)
-        title = first.body.strip().split("\n", 1)[0] if first else ""
-        topic = title[:60] + ("…" if len(title) > 60 else "")
+        topic = thread_topic(messages)
         is_current = loc.branch is None and t.id == current
         members = {}
         if not show_all:

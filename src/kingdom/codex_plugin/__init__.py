@@ -19,6 +19,7 @@ CODEX_HOOK_EVENTS = (
     "SubagentStart",
     "SubagentStop",
     "UserPromptSubmit",
+    "PreToolUse",
     "PostToolUse",
     "Stop",
 )
