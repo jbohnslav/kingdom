@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from legacy import ensure_branch_layout, set_current_run
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli import app
@@ -43,7 +43,6 @@ class TestSubagentLifecycle:
     def setup_parent(self, tmp_path: Path) -> tuple:
         feature = "feature/native-agents"
         branch = ensure_branch_layout(tmp_path, feature)
-        set_current_run(tmp_path, feature)
         parent = resolve_execution_context(host="codex", session_id="parent-session", cwd=tmp_path)
         assert parent is not None
         ticket = Ticket(
@@ -54,7 +53,7 @@ class TestSubagentLifecycle:
         )
         path = branch / "tickets" / "aaaa.md"
         write_ticket(ticket, path)
-        record_execution_ticket_context(tmp_path, parent, ticket.id, feature=feature)
+        record_execution_ticket_context(tmp_path, parent, ticket.id, location=f"branch:{branch.name}")
         return parent, path
 
     def test_subagent_inherits_parent_ticket_without_taking_ownership(self, tmp_path: Path) -> None:
@@ -91,12 +90,15 @@ class TestSubagentLifecycle:
         assert read_ticket(ticket_path).assignee == parent.context_id
         assert "inherit Kingdom ticket aaaa" in output["hookSpecificOutput"]["additionalContext"]
 
-    def test_explicit_subagent_ticket_is_assigned_to_child(self, tmp_path: Path) -> None:
+    def test_explicit_child_ticket_ignores_inherited_context(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         parent, _ = self.setup_parent(tmp_path)
         branch = ensure_branch_layout(tmp_path, "feature/native-agents")
         child_path = branch / "tickets" / "bbbb.md"
         write_ticket(Ticket(id="bbbb", status="open", title="Child ticket"), child_path)
 
+        monkeypatch.setenv("KD_CONTEXT", "parent-session")
         handle_subagent_start(
             HostEvent(
                 host=Host.CODEX,
@@ -111,6 +113,7 @@ class TestSubagentLifecycle:
         )
 
         child = resolve_execution_context(
+            prefer_session_id=True,
             host="codex",
             session_id="child-1",
             role="subagent",
@@ -123,6 +126,33 @@ class TestSubagentLifecycle:
         assert ticket.status == "in_progress"
         assert ticket.assignee is None
         assert read_execution_ticket_context(tmp_path, child)["ticket_id"] == "bbbb"
+
+        handle_subagent_stop(
+            HostEvent(
+                host=Host.CODEX,
+                kind=EventKind.SUBAGENT_STOP,
+                cwd=tmp_path,
+                session_id="parent-session",
+                agent_id="child-1",
+                parent_agent_id="parent-session",
+            )
+        )
+        assert not read_execution_ticket_context(tmp_path, child)["active"]
+        binding = read_execution_ticket_context(tmp_path, parent)
+        assert binding["active"] and binding["ticket_id"] == "aaaa"
+
+    def test_identical_child_id_cannot_finish_parent(self, tmp_path: Path) -> None:
+        parent, _ = self.setup_parent(tmp_path)
+        event = HostEvent(
+            host=Host.CODEX,
+            kind=EventKind.SUBAGENT_STOP,
+            session_id="parent-session",
+            agent_id="parent-session",
+            parent_agent_id="parent-session",
+            cwd=tmp_path,
+        )
+        handle_subagent_stop(event)
+        assert read_execution_ticket_context(tmp_path, parent)["active"]
 
     def test_reused_child_identity_changes_focus_without_assignment(self, tmp_path: Path) -> None:
         parent, _ = self.setup_parent(tmp_path)
@@ -217,7 +247,6 @@ class TestSubagentLifecycle:
 
     def test_missing_parent_binding_prompts_for_explicit_start_without_guessing(self, tmp_path: Path) -> None:
         ensure_branch_layout(tmp_path, "feature/native-agents")
-        set_current_run(tmp_path, "feature/native-agents")
 
         output = json.loads(
             handle_subagent_start(
@@ -241,13 +270,12 @@ class TestCursorHookAdapter:
     def setup_binding(self, tmp_path: Path, session_id: str = "cursor-parent") -> tuple:
         feature = "feature/cursor-hooks"
         branch = ensure_branch_layout(tmp_path, feature)
-        set_current_run(tmp_path, feature)
         context = resolve_execution_context(host="cursor", session_id=session_id, cwd=tmp_path)
         assert context is not None
         ticket = Ticket(id="cafe", status="in_progress", title="Cursor ticket", assignee=context.context_id)
         ticket_path = branch / "tickets" / "cafe.md"
         write_ticket(ticket, ticket_path)
-        record_execution_ticket_context(tmp_path, context, ticket.id, feature=feature)
+        record_execution_ticket_context(tmp_path, context, ticket.id, location=f"branch:{branch.name}")
         return context, ticket_path
 
     def test_session_start_uses_cursor_output_schema(self, tmp_path: Path) -> None:
@@ -418,12 +446,11 @@ class TestTicketCheckpoints:
     def setup_binding(self, tmp_path: Path, ticket_id: str = "aaaa") -> Path:
         feature = "feature/checkpoint"
         branch = ensure_branch_layout(tmp_path, feature)
-        set_current_run(tmp_path, feature)
         context = resolve_execution_context(host="codex", session_id="session-1", cwd=tmp_path)
         assert context is not None
         path = branch / "tickets" / f"{ticket_id}.md"
         write_ticket(Ticket(id=ticket_id, status="in_progress", title="Checkpoint", assignee=context.context_id), path)
-        record_execution_ticket_context(tmp_path, context, ticket_id, feature=feature)
+        record_execution_ticket_context(tmp_path, context, ticket_id, location=f"branch:{branch.name}")
         return path
 
     def test_pre_compact_requests_structured_exact_ticket_checkpoint(self, tmp_path: Path) -> None:
@@ -562,7 +589,7 @@ class TestTicketCheckpoints:
         assert context is not None
         sibling = resolve_execution_context(host="codex", session_id="session-2", cwd=tmp_path)
         assert sibling is not None
-        record_execution_ticket_context(tmp_path, sibling, "aaaa", feature="feature/checkpoint")
+        record_execution_ticket_context(tmp_path, sibling, "aaaa", location="branch:feature-checkpoint")
 
         output = json.loads(
             handle_session_end(
@@ -585,7 +612,7 @@ class TestTicketCheckpoints:
         assert context is not None
         sibling = resolve_execution_context(host="codex", session_id="session-2", cwd=tmp_path)
         assert sibling is not None
-        record_execution_ticket_context(tmp_path, sibling, "aaaa", feature="feature/checkpoint")
+        record_execution_ticket_context(tmp_path, sibling, "aaaa", location="branch:feature-checkpoint")
 
         with patch.dict(os.environ, {"KD_CONTEXT": "session-2", "KD_HOST": "codex"}):
             handle_session_end(
@@ -639,7 +666,6 @@ class TestTicketCheckpoints:
 
     def test_missing_exact_binding_fails_open_without_branch_guess(self, tmp_path: Path) -> None:
         ensure_branch_layout(tmp_path, "feature/checkpoint")
-        set_current_run(tmp_path, "feature/checkpoint")
 
         assert (
             handle_pre_compact(
@@ -926,13 +952,12 @@ class TestStopHandler:
     ) -> None:
         context = resolve_execution_context(host="claude", session_id=session_id, cwd=cwd or base)
         assert context is not None
-        record_execution_ticket_context(base, context, ticket_id, feature=feature, location=location)
+        record_execution_ticket_context(base, context, ticket_id, location=location or f"branch:{feature}")
 
     def create_bound_ticket(self, tmp_path: Path, ticket_id: str, session_id: str = "sess-1") -> None:
         context = resolve_execution_context(host="claude", session_id=session_id, cwd=tmp_path)
         assert context is not None
         self.create_ticket(tmp_path, "branch-a", ticket_id, assignee=context.context_id)
-        set_current_run(tmp_path, "branch-a")
         self.bind_ticket(tmp_path, ticket_id, session_id=session_id)
 
     @pytest.mark.parametrize("host", [Host.CLAUDE, Host.CODEX])
@@ -984,7 +1009,6 @@ class TestStopHandler:
         self.do_work(tmp_path)
         self.create_bound_ticket(tmp_path, "9999", session_id="other-session")
         self.create_ticket(tmp_path, "branch-a", "7e15")
-        set_current_run(tmp_path, "branch-a")
         self.bind_ticket(tmp_path, "7e15", feature="branch-a")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
@@ -999,7 +1023,6 @@ class TestStopHandler:
         worktree.mkdir()
 
         self.create_ticket(kingdom_base, "branch-a", "7e15")
-        set_current_run(kingdom_base, "branch-a")
         env = {
             "CLAUDE_PROJECT_DIR": str(worktree),
             "KD_BASE": str(kingdom_base),
@@ -1027,7 +1050,6 @@ class TestStopHandler:
             backlog_tickets / "7e15.md",
         )
         ensure_branch_layout(tmp_path, "branch-a")
-        set_current_run(tmp_path, "branch-a")
         self.bind_ticket(tmp_path, "7e15", feature="branch-a", location="backlog")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
@@ -1047,7 +1069,6 @@ class TestStopHandler:
             archived_tickets / "7e15.md",
         )
         ensure_branch_layout(tmp_path, "branch-a")
-        set_current_run(tmp_path, "branch-a")
         self.bind_ticket(tmp_path, "7e15", feature="branch-a", location="archive:old-feature")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
@@ -1059,7 +1080,6 @@ class TestStopHandler:
         self.setup_session(tmp_path)
         self.do_work(tmp_path)
         self.create_ticket(tmp_path, "branch-a", "7e15", status="closed")
-        set_current_run(tmp_path, "branch-a")
         self.bind_ticket(tmp_path, "7e15", feature="branch-a")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
@@ -1069,7 +1089,6 @@ class TestStopHandler:
         self.setup_session(tmp_path)
         self.do_work(tmp_path)
         self.create_ticket(tmp_path, "branch-a", "7e15", assignee="peasant-7e15")
-        set_current_run(tmp_path, "branch-a")
         self.bind_ticket(tmp_path, "7e15", feature="branch-a")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
@@ -1080,7 +1099,6 @@ class TestStopHandler:
         self.do_work(tmp_path)
         self.create_ticket(tmp_path, "branch-a", "7e15")
         ensure_branch_layout(tmp_path, "branch-b")
-        set_current_run(tmp_path, "branch-b")
         self.bind_ticket(tmp_path, "7e15", feature="branch-a")
 
         output = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-1", cwd=tmp_path))
@@ -1096,9 +1114,7 @@ class TestStopHandler:
         self.bind_ticket(tmp_path, "aaaa", feature="branch-a", session_id="sess-a")
         self.bind_ticket(tmp_path, "bbbb", feature="branch-b", session_id="sess-b")
 
-        set_current_run(tmp_path, "branch-a")
         output_a = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-a", cwd=tmp_path))
-        set_current_run(tmp_path, "branch-b")
         output_b = handle_stop(HostEvent(host=Host.CLAUDE, kind=EventKind.STOP, session_id="sess-b", cwd=tmp_path))
 
         assert "ticket aaaa" in json.loads(output_a)["systemMessage"]

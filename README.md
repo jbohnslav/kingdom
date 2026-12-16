@@ -36,7 +36,8 @@ kd tk find <id>
 kd tk show
 ```
 
-The first create initializes `.kd/` and installs the agent skill. Use the
+The first create initializes `.kd/` and installs missing agent skills.
+Use `kd update` to refresh existing installations. Use the
 absolute path from `kd tk find` to edit the ticket. Write the spec, decisions,
 branch, important paths, test results and next step in ordinary Markdown.
 Kingdom leaves interpretation of those notes to you and your agents.
@@ -64,6 +65,10 @@ Hand's focus intact. Use `kd tk current --id` to see your focus. Where the
 host supplies no identity, set a distinct `KD_CONTEXT` for each session.
 Session age is a hint. Removing stale records with `kd status --prune-stale`
 leaves the tickets intact.
+
+`kd status` groups active tasks and subtasks under their nearest epic.
+Progress counts each ticket in that group once, including completed work.
+Use `kd tk show --all` for the Markdown of the tickets selected by `kd tk ls`.
 
 New tickets live in the main checkout at `.kd/tickets/<id>.md`. The seven
 hex characters are the full ID. An exact ID wins, otherwise a unique prefix

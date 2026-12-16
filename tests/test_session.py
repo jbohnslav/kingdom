@@ -11,33 +11,34 @@ from pathlib import Path
 import pytest
 
 from kingdom.session import (
+    council_context_name,
     get_agent_state,
     get_current_thread,
     session_path,
     set_current_thread,
+    thread_pointer,
     update_agent_state,
 )
 from kingdom.state import sessions_root
 
-BRANCH = "feature/test-branch"
-
 
 class TestPathHelpers:
     def test_session_path(self, project: Path) -> None:
-        p = session_path(project, BRANCH, "claude")
-        assert p == sessions_root(project, BRANCH) / "claude.json"
+        p = session_path(project, "claude")
+        assert p == sessions_root(project) / council_context_name() / "claude.json"
 
 
 class TestGetAgentState:
     def test_returns_default_when_no_file(self, project: Path) -> None:
-        state = get_agent_state(project, BRANCH, "claude")
+        state = get_agent_state(project, "claude")
         assert state.name == "claude"
         assert state.status == "idle"
         assert state.resume_id is None
         assert state.pid is None
 
     def test_reads_existing_json(self, project: Path) -> None:
-        p = session_path(project, BRANCH, "claude")
+        p = session_path(project, "claude")
+        p.parent.mkdir(exist_ok=True, parents=True)
         p.write_text(
             json.dumps(
                 {
@@ -55,7 +56,7 @@ class TestGetAgentState:
             encoding="utf-8",
         )
 
-        state = get_agent_state(project, BRANCH, "claude")
+        state = get_agent_state(project, "claude")
         assert state.name == "claude"
         assert state.status == "working"
         assert state.resume_id == "sess-abc"
@@ -68,23 +69,22 @@ class TestGetAgentState:
 
 class TestUpdateAgentState:
     def test_updates_single_field(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", status="idle", resume_id="sess-1")
+        update_agent_state(project, "claude", status="idle", resume_id="sess-1")
 
-        updated = update_agent_state(project, BRANCH, "claude", status="working")
+        updated = update_agent_state(project, "claude", status="working")
         assert updated.status == "working"
         assert updated.resume_id == "sess-1"  # preserved
 
         # Verify persisted
-        reread = get_agent_state(project, BRANCH, "claude")
+        reread = get_agent_state(project, "claude")
         assert reread.status == "working"
         assert reread.resume_id == "sess-1"
 
     def test_updates_multiple_fields(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude")
+        update_agent_state(project, "claude")
 
         updated = update_agent_state(
             project,
-            BRANCH,
             "claude",
             status="working",
             pid=9999,
@@ -95,45 +95,46 @@ class TestUpdateAgentState:
         assert updated.ticket == "042"
 
     def test_unknown_field_raises(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude")
+        update_agent_state(project, "claude")
 
         with pytest.raises(ValueError, match="Unknown AgentState field"):
-            update_agent_state(project, BRANCH, "claude", bogus="value")
+            update_agent_state(project, "claude", bogus="value")
 
 
 class TestCurrentThread:
     def test_get_returns_none_when_unset(self, project: Path) -> None:
-        assert get_current_thread(project, BRANCH) is None
+        assert get_current_thread(project) is None
 
     def test_set_and_get(self, project: Path) -> None:
-        set_current_thread(project, BRANCH, "council-caching-debate")
-        assert get_current_thread(project, BRANCH) == "council-caching-debate"
+        set_current_thread(project, "council-caching-debate")
+        assert get_current_thread(project) == "council-caching-debate"
 
     def test_preserves_existing_state_json_fields(self, project: Path) -> None:
         # Write extra fields to state.json
-        state_path = project / ".kd" / "branches" / "feature-test-branch" / "state.json"
+        state_path = thread_pointer(project)
+        state_path.parent.mkdir(exist_ok=True, parents=True)
         state_path.write_text(json.dumps({"branch": "feature/test-branch"}) + "\n", encoding="utf-8")
 
-        set_current_thread(project, BRANCH, "my-thread")
+        set_current_thread(project, "my-thread")
 
         data = json.loads(state_path.read_text(encoding="utf-8"))
         assert data["current_thread"] == "my-thread"
         assert data["branch"] == "feature/test-branch"
 
     def test_clear_current_thread(self, project: Path) -> None:
-        set_current_thread(project, BRANCH, "my-thread")
-        assert get_current_thread(project, BRANCH) == "my-thread"
+        set_current_thread(project, "my-thread")
+        assert get_current_thread(project) == "my-thread"
 
-        set_current_thread(project, BRANCH, None)
-        assert get_current_thread(project, BRANCH) is None
+        set_current_thread(project, None)
+        assert get_current_thread(project) is None
 
     def test_get_returns_none_when_no_state_json(self, tmp_path: Path) -> None:
-        assert get_current_thread(tmp_path, "no-such-branch") is None
+        assert get_current_thread(tmp_path) is None
 
     def test_overwrite_current_thread(self, project: Path) -> None:
-        set_current_thread(project, BRANCH, "thread-1")
-        set_current_thread(project, BRANCH, "thread-2")
-        assert get_current_thread(project, BRANCH) == "thread-2"
+        set_current_thread(project, "thread-1")
+        set_current_thread(project, "thread-2")
+        assert get_current_thread(project) == "thread-2"
 
 
 # ---------------------------------------------------------------------------
@@ -189,9 +190,9 @@ class TestLockedJsonUpdate:
 
     def test_concurrent_update_agent_state(self, project: Path) -> None:
         """Multiple processes bump a counter on an existing agent state file."""
-        update_agent_state(project, BRANCH, "claude", status="working")
+        update_agent_state(project, "claude", status="working")
 
-        json_path = session_path(project, BRANCH, "claude")
+        json_path = session_path(project, "claude")
         n = 20
         spawn_workers(self.src_dir(), str(json_path), n)
 

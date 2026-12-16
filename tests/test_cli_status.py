@@ -9,7 +9,11 @@ import pytest
 from typer.testing import CliRunner
 
 from kingdom.cli import app
-from kingdom.state import ensure_base_layout, record_execution_ticket_context, resolve_execution_context
+from kingdom.state import (
+    ensure_base_layout,
+    record_execution_ticket_context,
+    resolve_execution_context,
+)
 from kingdom.ticket import Ticket, write_ticket
 
 
@@ -28,7 +32,7 @@ def test_overview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     os.utime(path, (before.timestamp(), before.timestamp()))
     context = resolve_execution_context(host="codex", session_id="before", prefer_session_id=True, now=before)
     assert context
-    record_execution_ticket_context(tmp_path, context, child.id, feature="feature")
+    record_execution_ticket_context(tmp_path, context, child.id, location="branch:feature")
     runner = CliRunner()
     result = runner.invoke(app, ["status"])
     assert result.exit_code == 0, result.output

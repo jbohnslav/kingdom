@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
-from legacy import ensure_branch_layout, set_current_run
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli.ticket import ticket_app
@@ -19,7 +19,6 @@ BRANCH = "feature/ticket-test"
 
 def setup_project(base: Path) -> None:
     ensure_branch_layout(base, BRANCH)
-    set_current_run(base, BRANCH)
 
 
 def tickets_dir(base: Path) -> Path:

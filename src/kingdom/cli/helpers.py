@@ -263,7 +263,7 @@ def install_skill_target(target: Path, files: dict[str, bytes]) -> tuple[SkillTa
     return "updated", "managed files refreshed"
 
 
-def install_skill() -> SkillInstallStatus:
+def install_skill(*, missing_only: bool = False) -> SkillInstallStatus:
     """Install the bundled kingdom skill to supported local agent skill dirs.
 
     Copies SKILL.md and reference files from the package into Claude, and into
@@ -284,6 +284,8 @@ def install_skill() -> SkillInstallStatus:
         failed_targets = 0
 
         for target in targets:
+            if missing_only and (not target.enabled or target.path.exists() or target.path.is_symlink()):
+                continue
             if not target.enabled:
                 typer.echo(f"  {target.host}: skipped — {target.note}")
                 continue

@@ -1612,7 +1612,7 @@ class TestFindTicketLocations:
 
     def test_current_branch_does_not_hide_other_matches(self, tmp_path: Path) -> None:
         """Checking out a branch must not silently choose between duplicate IDs."""
-        from legacy import ensure_branch_layout, set_current_run
+        from legacy import ensure_branch_layout
 
         from kingdom.state import ensure_base_layout
 
@@ -1620,7 +1620,6 @@ class TestFindTicketLocations:
         # Use names that force alphabetical order to differ from current-branch order
         ensure_branch_layout(tmp_path, "aaa-other")
         ensure_branch_layout(tmp_path, "zzz-current")
-        set_current_run(tmp_path, "zzz-current")
 
         created = datetime(2026, 2, 4, 16, 0, 0, tzinfo=UTC)
         ticket = Ticket(id="same1", status="open", created=created, title="Same ticket")
@@ -1656,14 +1655,13 @@ class TestCollectAllTicketsCollisions:
         assert ids.count("dup2") == 2
 
     def test_status_collection_flags_ambiguous_references(self, tmp_path: Path) -> None:
-        from legacy import ensure_branch_layout, set_current_run
+        from legacy import ensure_branch_layout
 
         from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         other_dir = ensure_branch_layout(tmp_path, "aaa-other") / "tickets"
         current_dir = ensure_branch_layout(tmp_path, "zzz-current") / "tickets"
-        set_current_run(tmp_path, "zzz-current")
         created = datetime.now(UTC)
         write_ticket(
             Ticket(id="same", status="closed", title="Stale copy", created=created),
@@ -1734,3 +1732,34 @@ class TestAppendWorklogEntryAuthor:
 
         assert "[peasant-ab12]" in entry
         assert "[peasant-ab12]" in path.read_text()
+
+
+@pytest.mark.parametrize("new_status", ["in_progress", "closed"])
+def test_stale_legacy_backlog_edit_preserves_status(tmp_path: Path, new_status: str) -> None:
+    path = tmp_path / ".kd/backlog/tickets/abcd.md"
+    write_ticket(Ticket(id="abcd", title="Old idea", status="open"), path)
+    stale = read_ticket(path)
+    assert stale.status == "backlog"
+    current = read_ticket(path)
+    current.status = new_status
+    if new_status == "closed":
+        current.resolution = "completed"
+    write_ticket(current, path)
+    stale.links.append("abcd123")
+    write_ticket(stale, path)
+    merged = read_ticket(path)
+    assert merged.status == new_status and merged.resolution == current.resolution
+    assert merged.links == ["abcd123"]
+
+
+def test_legacy_pull_survives_concurrent_link(tmp_path: Path) -> None:
+    path = tmp_path / ".kd/backlog/tickets/abcd.md"
+    write_ticket(Ticket(id="abcd", title="Old idea", status="open"), path)
+    pull = read_ticket(path)
+    other = read_ticket(path)
+    other.links.append("other")
+    write_ticket(other, path)
+    pull.status = "open"
+    write_ticket(pull, path)
+    assert read_ticket(path).status == "open"
+    assert read_ticket(path).links == ["other"]

@@ -8,9 +8,6 @@ from unittest.mock import MagicMock
 from kingdom.thread import create_thread
 from kingdom.tui.widgets import MessagePanel, format_reply_text
 
-BRANCH = "feature/test-chat"
-
-
 # ---------------------------------------------------------------------------
 # format_reply_text
 # ---------------------------------------------------------------------------
@@ -118,8 +115,8 @@ class TestReplyHandler:
     def setup_app(self, project, tid, members=("claude",)):
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, tid, ["king", *members], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", *members], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         mock_input = MagicMock()
@@ -200,8 +197,8 @@ class TestReplyHandler:
         from kingdom.tui.app import ChatApp
 
         tid = "council-reply-help"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 

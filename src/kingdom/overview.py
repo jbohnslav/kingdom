@@ -7,7 +7,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from kingdom.state import DEFAULT_CONTEXT_STALE_AFTER, compact_context_id, list_execution_contexts
-from kingdom.ticket import ACTIVE_STATUSES, collect_tickets_by_location, ticket_statuses
+from kingdom.ticket import ACTIVE_STATUSES, Ticket, collect_tickets_by_location, ticket_statuses
+
+
+def project_for(ticket: Ticket, unique: dict[str, Ticket]) -> Ticket:
+    """Follow unambiguous parents to the nearest epic or top-level task."""
+    current = ticket
+    seen = set()
+    while current.type != "epic" and current.parent in unique:
+        if current.id in seen:
+            return ticket
+        seen.add(current.id)
+        current = unique[current.parent]
+    return current
 
 
 def project_overview(base: Path, stale_after: timedelta = DEFAULT_CONTEXT_STALE_AFTER) -> dict:
@@ -23,20 +35,20 @@ def project_overview(base: Path, stale_after: timedelta = DEFAULT_CONTEXT_STALE_
         path = ticket.source_path
         if path is None:
             continue
-        parent = unique.get(ticket.parent)
-        if parent:
-            children[parent.source_path].append(path)
+        project = project_for(ticket, unique)
+        if project is not ticket:
+            children[project.source_path].append(path)
         active = ticket.status in ACTIVE_STATUSES
         if active:
-            projects.add(parent.source_path if parent else path)
-        epic = ticket if ticket.type == "epic" else parent
+            projects.add(project.source_path)
         row = {
             "id": ticket.id,
             "title": ticket.title,
             "status": ticket.status,
             "type": ticket.type,
             "parent": ticket.parent,
-            "epic": epic.id if epic and epic.type == "epic" else None,
+            "epic": project.id if project.type == "epic" else None,
+            "project": project.id,
             "path": str(path),
             "location": location,
             "ambiguous": statuses[ticket.id] == "ambiguous",
@@ -126,8 +138,8 @@ def render_overview(data: dict) -> str:
 
     children = defaultdict(list)
     for ticket in data["tickets"]:
-        if ticket["active"] and ticket["parent"] and not ticket["ambiguous_parent"]:
-            children[ticket["parent"]].append(ticket)
+        if ticket["active"] and ticket["project"] != ticket["id"]:
+            children[ticket["project"]].append(ticket)
     for project in data["projects"]:
         lines.extend(["", line(project)])
         lines.extend("  " + line(child) for child in children[project["id"]])

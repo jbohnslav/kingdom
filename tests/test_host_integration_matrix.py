@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from legacy import ensure_branch_layout, set_current_run
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli import app
@@ -28,6 +28,7 @@ from kingdom.codex_plugin import CODEX_HOOK_EVENTS
 from kingdom.lifecycle import CURSOR_EVENTS, Host, normalize_host_event
 from kingdom.state import (
     branch_root,
+    normalize_branch_name,
     read_execution_ticket_context,
     record_execution_ticket_context,
     resolve_execution_context,
@@ -76,7 +77,6 @@ EXPECTED_EVENT_NAMES = {
 def setup_bound_host_ticket(base: Path, host: Host, ticket_id: str = "host1") -> tuple[Path, str]:
     branch = "feature/host-matrix"
     branch_dir = ensure_branch_layout(base, branch)
-    set_current_run(base, branch)
     context = resolve_execution_context(host=host.value, session_id=f"{host.value}-session", cwd=base)
     assert context is not None
     ticket_path = branch_dir / "tickets" / f"{ticket_id}.md"
@@ -90,7 +90,7 @@ def setup_bound_host_ticket(base: Path, host: Host, ticket_id: str = "host1") ->
         ),
         ticket_path,
     )
-    record_execution_ticket_context(base, context, ticket_id, feature=branch)
+    record_execution_ticket_context(base, context, ticket_id, location="branch:" + normalize_branch_name(branch))
     return ticket_path, context.context_id
 
 
@@ -133,7 +133,6 @@ def test_same_branch_claude_codex_and_cursor_bindings_are_isolated() -> None:
         base = Path.cwd()
         branch = "feature/host-matrix"
         ensure_branch_layout(base, branch)
-        set_current_run(base, branch)
         tickets_dir = branch_root(base, branch) / "tickets"
 
         for host, ticket_id in host_tickets.items():

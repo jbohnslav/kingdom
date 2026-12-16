@@ -30,7 +30,7 @@ from kingdom.state import (
     read_execution_ticket_context,
     record_execution_ticket_context,
     resolve_execution_context,
-    ticket_assignment_lock_path,
+    ticket_lifecycle_lock_path,
     write_json,
 )
 from kingdom.ticket import (
@@ -262,11 +262,12 @@ def find_stop_ticket_id(project_dir: str | None, session_id: str, host: str = "c
 
 
 def subagent_contexts(event: HostEvent) -> tuple[ExecutionContext | None, ExecutionContext | None]:
-    if not event.agent_id or not event.parent_agent_id:
+    if not event.agent_id or not event.parent_agent_id or event.agent_id == event.parent_agent_id:
         return None, None
     parent = resolve_execution_context(
         session_id=event.parent_agent_id,
         host=event.host.value,
+        prefer_session_id=True,
         cwd=event.cwd,
     )
     if parent is None:
@@ -274,6 +275,7 @@ def subagent_contexts(event: HostEvent) -> tuple[ExecutionContext | None, Execut
     child = resolve_execution_context(
         session_id=event.agent_id,
         host=event.host.value,
+        prefer_session_id=True,
         role="subagent",
         parent_agent_id=parent.context_id,
         agent_type=event.agent_type,
@@ -297,14 +299,14 @@ def subagent_context_output(event: HostEvent, message: str) -> str:
     )
 
 
-def assign_explicit_subagent_ticket(
+def start_explicit_subagent_ticket(
     base: Path,
     event: HostEvent,
     child: ExecutionContext,
 ) -> str | None:
     if not event.ticket_hint:
         return None
-    with flock(ticket_assignment_lock_path(base)):
+    with flock(ticket_lifecycle_lock_path(base)):
         try:
             result = find_ticket(base, event.ticket_hint)
         except AmbiguousTicketMatch:
@@ -325,7 +327,7 @@ def assign_explicit_subagent_ticket(
             location=result.location,
         )
     return (
-        f"Kingdom assigned you ticket {ticket.id}. Keep its Markdown body, acceptance criteria, and worklog current; "
+        f"Your current Kingdom ticket is {ticket.id}. Keep its Markdown body, acceptance criteria, and worklog current; "
         "do not close it unless your parent asked you to own completion."
     )
 
@@ -361,7 +363,7 @@ def reactivate_resumed_context(base: Path, event: HostEvent) -> None:
     binding = read_execution_ticket_context(base, context)
     if binding is None or binding.get("active") is not False:
         return
-    with flock(ticket_assignment_lock_path(base)):
+    with flock(ticket_lifecycle_lock_path(base)):
         binding = read_execution_ticket_context(base, context)
         if binding is None or binding.get("active") is not False:
             return
@@ -443,15 +445,16 @@ def handle_subagent_start(event: HostEvent) -> str:
     parent, child = subagent_contexts(event)
     if parent is None or child is None:
         return subagent_context_output(
-            event, "Kingdom could not identify this subagent context; run kd tk start <id> explicitly."
+            event,
+            "Kingdom could not identify a separate subagent session. Set a unique KD_CONTEXT before using kd tk start.",
         )
 
     base = hook_project_root(str(event.cwd))
-    explicit_message = assign_explicit_subagent_ticket(base, event, child)
+    explicit_message = start_explicit_subagent_ticket(base, event, child)
     if explicit_message:
         return subagent_context_output(event, explicit_message)
 
-    with flock(ticket_assignment_lock_path(base)):
+    with flock(ticket_lifecycle_lock_path(base)):
         parent_binding = read_execution_ticket_context(base, parent)
         if not parent_binding or not bound_ticket(base, parent_binding):
             return subagent_context_output(

@@ -47,7 +47,7 @@ def branches_root(base: Path) -> Path:
 
 
 def branch_root(base: Path, branch: str) -> Path:
-    return branches_root(base) / normalize_branch_name(branch) if branch else state_root(base)
+    return branches_root(base) / normalize_branch_name(branch)
 
 
 def backlog_root(base: Path) -> Path:
@@ -119,7 +119,7 @@ def execution_context_root(base: Path) -> Path:
     return runtime_root(base) / "contexts"
 
 
-def ticket_assignment_lock_path(base: Path) -> Path:
+def ticket_lifecycle_lock_path(base: Path) -> Path:
     return runtime_root(base) / ".ticket-assignment.lock"
 
 
@@ -262,8 +262,7 @@ def record_execution_ticket_context(
     context: ExecutionContext,
     ticket_id: str,
     *,
-    feature: str = "",
-    location: str | None = None,
+    location: str = "project",
 ) -> None:
     path = execution_context_path(base, context)
     record = {
@@ -277,8 +276,7 @@ def record_execution_ticket_context(
         "cwd": context.cwd,
         "source": context.source,
         "ticket_id": ticket_id,
-        "feature": normalize_branch_name(feature) if feature else "",
-        "location": location or (f"branch:{normalize_branch_name(feature)}" if feature else "project"),
+        "location": location,
         "last_seen": context.last_seen.isoformat(),
         "active": True,
     }
@@ -396,7 +394,6 @@ def parse_context_last_seen(value: object) -> datetime | None:
 def list_execution_contexts(
     base: Path,
     *,
-    feature: str | None = None,
     stale_after: timedelta = DEFAULT_CONTEXT_STALE_AFTER,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
@@ -405,14 +402,11 @@ def list_execution_contexts(
         return []
 
     current_time = now or datetime.now(UTC)
-    normalized_feature = normalize_branch_name(feature) if feature else None
     records: list[tuple[datetime, dict[str, Any]]] = []
     for path in contexts_root.glob("*.json"):
         try:
             data = read_json(path)
         except (FileNotFoundError, json.JSONDecodeError, OSError):
-            continue
-        if normalized_feature and data.get("feature") != normalized_feature:
             continue
         if not isinstance(data.get("context_id"), str) or not isinstance(data.get("host"), str):
             continue
@@ -432,14 +426,13 @@ def list_execution_contexts(
 def prune_stale_execution_contexts(
     base: Path,
     *,
-    feature: str | None = None,
     stale_after: timedelta = DEFAULT_CONTEXT_STALE_AFTER,
     now: datetime | None = None,
 ) -> list[str]:
     current_time = now or datetime.now(UTC)
     stale_contexts = [
         context
-        for context in list_execution_contexts(base, feature=feature, stale_after=stale_after, now=current_time)
+        for context in list_execution_contexts(base, stale_after=stale_after, now=current_time)
         if context["stale"]
     ]
     stale_ids = {context["context_id"] for context in stale_contexts}
@@ -463,21 +456,20 @@ def prune_stale_execution_contexts(
     return sorted(removed)
 
 
-def logs_root(base: Path, feature: str) -> Path:
-    return branch_root(base, feature) / "logs"
+def logs_root(base: Path) -> Path:
+    return state_root(base) / "logs"
 
 
-def sessions_root(base: Path, feature: str) -> Path:
-    return branch_root(base, feature) / "sessions"
+def sessions_root(base: Path) -> Path:
+    return state_root(base) / "sessions"
 
 
-def tickets_root(base: Path, feature: str = "") -> Path:
-    return branch_root(base, feature) / "tickets"
+def tickets_root(base: Path) -> Path:
+    return state_root(base) / "tickets"
 
 
-def threads_root(base: Path, feature: str) -> Path:
-    """Path to threads directory under branch structure."""
-    return branch_root(base, feature) / "threads"
+def threads_root(base: Path) -> Path:
+    return state_root(base) / "threads"
 
 
 def ensure_dir(path: Path) -> None:

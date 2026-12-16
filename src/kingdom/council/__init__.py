@@ -10,7 +10,6 @@ from .council import Council
 
 def create_council(
     base: Path,
-    feature: str,
     *,
     writable: bool = False,
     timeout: int | None = None,
@@ -24,7 +23,7 @@ def create_council(
     """
     from kingdom.state import logs_root
 
-    logs_dir = logs_root(base, feature)
+    logs_dir = logs_root(base)
     logs_dir.mkdir(parents=True, exist_ok=True)
 
     c = Council.create(logs_dir=logs_dir, base=base, phase=phase)
@@ -33,7 +32,7 @@ def create_council(
             m.writable = True
     if timeout is not None:
         c.timeout = timeout
-    c.load_sessions(base, feature)
+    c.load_sessions(base)
     return c
 
 

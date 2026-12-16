@@ -484,16 +484,9 @@ def build_codex_command(
     if skip_permissions:
         parts.insert(1, "--dangerously-bypass-approvals-and-sandbox")
     else:
-        parts.extend(
-            [
-                "-c",
-                'sandbox_permissions=["disk-full-read-access"]',
-                "-c",
-                "mcp_servers={}",
-                "-c",
-                "plugins={}",
-            ]
-        )
+        # --sandbox belongs to exec, before the optional resume subcommand.
+        parts[1:1] = ["--sandbox", "read-only"]
+        parts.extend(["-c", "mcp_servers={}", "-c", "plugins={}"])
     if config.model:
         parts.extend(["--model", config.model])
     if config.effort:

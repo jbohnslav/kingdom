@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from legacy import ensure_branch_layout, set_current_run
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli import app
@@ -23,7 +23,6 @@ BRANCH = "feature/concurrent-contexts"
 
 def setup_project(base: Path, ticket_ids: list[str]) -> Path:
     ensure_branch_layout(base, BRANCH)
-    set_current_run(base, BRANCH)
     tickets_dir = branch_root(base, BRANCH) / "tickets"
     for ticket_id in ticket_ids:
         write_ticket(

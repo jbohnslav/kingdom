@@ -14,6 +14,7 @@ from kingdom.cli.ticket import ticket_app
 from kingdom.state import (
     branch_root,
     execution_context_path,
+    normalize_branch_name,
     record_execution_ticket_context,
     resolve_execution_context,
 )
@@ -145,7 +146,7 @@ class TestTicketLog:
         foreign = resolve_execution_context(session_id="foreign", host="codex", now=stale_time, cwd=cli_project)
         assert owner is not None
         assert foreign is not None
-        record_execution_ticket_context(cli_project, owner, "lg07", feature=BRANCH)
+        record_execution_ticket_context(cli_project, owner, "lg07", location="branch:" + normalize_branch_name(BRANCH))
         ticket = Ticket(
             id="lg07",
             status="in_progress",
@@ -179,7 +180,7 @@ class TestTicketLog:
         stale_time = datetime.now(UTC) - timedelta(days=2)
         owner = resolve_execution_context(session_id="owner", host="codex", now=stale_time, cwd=cli_project)
         assert owner is not None
-        record_execution_ticket_context(cli_project, owner, "lg08", feature=BRANCH)
+        record_execution_ticket_context(cli_project, owner, "lg08", location="branch:" + normalize_branch_name(BRANCH))
         ticket = Ticket(
             id="lg08",
             status="in_progress",

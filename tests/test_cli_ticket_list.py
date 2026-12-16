@@ -746,8 +746,8 @@ class TestTicketListTable:
         assert result.exit_code == 0
         assert "P1" in result.output
 
-    def test_table_shows_assignee(self, cli_project: Path) -> None:
-        """Assignee should be visible when set."""
+    def test_table_ignores_legacy_assignee(self, cli_project: Path) -> None:
+        """Historical metadata does not indicate activity."""
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
 
         ticket = Ticket(
@@ -758,7 +758,7 @@ class TestTicketListTable:
         result = runner.invoke(ticket_app, ["list"])
 
         assert result.exit_code == 0
-        assert "@alice" in result.output
+        assert "@alice" not in result.output
 
     def test_start_does_not_set_assignee(self, cli_project: Path) -> None:
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"

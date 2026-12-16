@@ -240,7 +240,11 @@ def read_ticket(path: Path) -> Ticket:
     if not path.exists():
         raise FileNotFoundError(f"Ticket file not found: {path}")
 
-    content = path.read_text(encoding="utf-8")
+    return parse_ticket_file(path, path.read_text(encoding="utf-8"))
+
+
+def parse_ticket_file(path: Path, content: str) -> Ticket:
+    """Interpret every on-disk snapshot with the same legacy backlog rules."""
     ticket = parse_ticket(content)
     ticket.source_path = path.resolve()
     # Older backlog files used open for ideas. Only an explicit pull/reopen selects them.
@@ -334,8 +338,8 @@ def merge_ticket_update(ticket: Ticket, path: Path) -> Ticket:
     if current_content == ticket.source_content:
         return ticket
 
-    original = parse_ticket(ticket.source_content)
-    current = parse_ticket(current_content)
+    original = parse_ticket_file(path, ticket.source_content)
+    current = parse_ticket_file(path, current_content)
     values = {}
     for ticket_field in fields(Ticket):
         name = ticket_field.name
@@ -436,6 +440,8 @@ def resolve_ticket_dependencies(
     status_by_id: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
     """Resolve a ticket's dependency IDs to the statuses used by readiness gates."""
+    if not ticket.deps:
+        return []
     statuses = status_by_id if status_by_id is not None else collect_ticket_statuses(base)
     return [(dep_id, statuses.get(dep_id, "unknown")) for dep_id in ticket.deps]
 

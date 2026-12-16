@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click import unstyle
-from legacy import ensure_branch_layout, set_current_run
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 import kingdom.cli.display as display_mod
@@ -571,7 +571,6 @@ class TestProjectRootDiscovery:
         """kd tk list from a subdirectory finds .kd/ at repo root."""
         ensure_base_layout(tmp_path)
         ensure_branch_layout(tmp_path, "test-branch")
-        set_current_run(tmp_path, "test-branch")
         subdir = tmp_path / "src" / "deep"
         subdir.mkdir(parents=True)
         with patch("kingdom.state.Path.cwd", return_value=subdir):
@@ -584,7 +583,6 @@ class TestProjectRootDiscovery:
         override.mkdir()
         ensure_base_layout(override)
         ensure_branch_layout(override, "env-branch")
-        set_current_run(override, "env-branch")
         with patch.dict(os.environ, {"KD_BASE": str(override)}):
             result = runner.invoke(app, ["tk", "list"])
         assert result.exit_code == 0

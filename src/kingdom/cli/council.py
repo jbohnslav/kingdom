@@ -18,11 +18,11 @@ import click
 import typer
 from rich.console import Console
 from rich.markdown import Markdown
-from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from kingdom.council import create_council
 from kingdom.session import get_current_thread, set_current_thread
 from kingdom.state import logs_root, read_execution_ticket_context, resolve_execution_context
+from kingdom.thread import thread_dir
 
 from .display import error_console, print_error
 from .helpers import require_project_root, verbose_echo
@@ -30,187 +30,68 @@ from .helpers import require_project_root, verbose_echo
 council_app = typer.Typer(name="council", help="Query council members.")
 
 
-def resolve_council_thread_id(
-    base: Path,
-    feature: str,
-    thread_id: str | None,
-    *,
-    command: str = "show",
-) -> str:
-    """Resolve a council thread ID from user input, current pointer, or most-recent fallback.
-
-    Resolution order:
-      1. If *thread_id* is given, resolve by exact or prefix match.
-      2. If not given, use the current_thread pointer.
-      3. If no current pointer, fall back to the most recently created council thread.
-
-    Prints informative messages when falling back and detailed errors
-    (with suggestions) when resolution fails.
-
-    Returns:
-        Resolved thread ID string.
-
-    Raises:
-        typer.Exit(code=1): On any resolution failure.
-    """
-    from kingdom.thread import (
-        AmbiguousThreadMatch,
-        ThreadNotFoundError,
-        list_threads,
-        resolve_thread,
-    )
-
-    # Case 1: explicit thread_id provided -- resolve with prefix matching
-    if thread_id is not None:
-        try:
-            meta = resolve_thread(base, feature, thread_id, pattern="council")
-            return meta.id
-        except AmbiguousThreadMatch as exc:
-            print_error(f"'{thread_id}' matches multiple threads:")
-            for m in exc.matches:
-                topic = topic_for_thread(base, feature, m.id)
-                label = f"  {m.id}  {m.created_at.strftime('%Y-%m-%d %H:%M')}"
-                if topic:
-                    label += f"  {topic}"
-                error_console.print(label)
-            error_console.print(f"\nBe more specific, e.g.: kd council {command} {exc.matches[0].id}")
-            raise typer.Exit(code=1) from None
-        except ThreadNotFoundError as exc:
-            print_error(f"Thread not found: {thread_id}")
-            if exc.available:
-                error_console.print("\nAvailable council threads:")
-                for t in exc.available[-5:]:
-                    topic = topic_for_thread(base, feature, t.id)
-                    label = f"  {t.id}  {t.created_at.strftime('%Y-%m-%d %H:%M')}"
-                    if topic:
-                        label += f"  {topic}"
-                    error_console.print(label)
-                if len(exc.available) > 5:
-                    error_console.print(f"  ... and {len(exc.available) - 5} more (use `kd council list`)")
-            else:
-                print_error("No council threads exist. Use `kd council ask` to start one.")
-            raise typer.Exit(code=1) from None
-
-    # Case 2: no explicit thread_id -- try current_thread pointer
-    current = get_current_thread(base, feature)
-    if current is not None:
-        from kingdom.thread import thread_dir
-
-        tdir = thread_dir(base, feature, current)
-        if tdir.exists():
-            return current
-        # Stale pointer -- fall through to most-recent
-
-    # Case 3: fall back to most recently created council thread
-    threads = list_threads(base, feature)
-    council_threads = [t for t in threads if t.pattern == "council"]
-    if council_threads:
-        picked = council_threads[-1]  # sorted by created_at asc
-        typer.echo(f"Using most recent thread: {picked.id}")
-        return picked.id
-
-    # No threads at all
-    print_error("No council threads. Use `kd council ask` to start one.")
-    raise typer.Exit(code=1)
-
-
-def resolve_council_thread_location(
-    base: Path,
-    feature: str,
-    thread_id: str | None,
-    *,
-    command: str = "show",
-) -> ThreadLocation:
-    """Like resolve_council_thread_id, but searches archived branches as fallback.
-
-    Returns a ThreadLocation with branch and archived info. Used by commands
-    that support viewing archived threads (show, chat).
-    """
+def resolve_council_thread_location(base: Path, thread_id: str | None, *, command: str) -> ThreadLocation:
+    """Only viewing commands can fall back to another Hand's recent thread."""
     from kingdom.thread import (
         AmbiguousThreadMatch,
         ThreadLocation,
         ThreadNotFoundError,
+        get_thread,
         list_threads,
         resolve_thread,
         resolve_thread_globally,
     )
 
-    # Case 1: explicit thread_id — try project threads first, then global search
-    if thread_id is not None:
+    if thread_id is None:
+        current = get_current_thread(base)
+        if current:
+            try:
+                meta = get_thread(base, current)
+                if meta.pattern == "council":
+                    return ThreadLocation(meta)
+            except FileNotFoundError:
+                pass
+        if command == "retry":
+            print_error("No current Council thread for this session. Use kd council list and kd council retry <id>.")
+            raise typer.Exit(code=1)
+        recent = [t for t in list_threads(base) if t.pattern == "council"]
+        if not recent:
+            print_error("No council threads. Use `kd council ask` to start one.")
+            raise typer.Exit(code=1)
+        typer.echo(f"Using most recent thread: {recent[-1].id}")
+        return ThreadLocation(recent[-1])
+
+    try:
         try:
-            meta = resolve_thread(base, feature, thread_id, pattern="council")
-            return ThreadLocation(meta=meta, branch=feature, archived=False)
-        except AmbiguousThreadMatch as exc:
-            # Ambiguous in project — show topics and exit
-            print_error(f"'{thread_id}' matches multiple threads:")
-            for m in exc.matches:
-                topic = topic_for_thread(base, feature, m.id)
-                label = f"  {m.id}  {m.created_at.strftime('%Y-%m-%d %H:%M')}"
-                if topic:
-                    label += f"  {topic}"
-                error_console.print(label)
-            error_console.print(f"\nBe more specific, e.g.: kd council {command} {exc.matches[0].id}")
-            raise typer.Exit(code=1) from None
+            return ThreadLocation(resolve_thread(base, thread_id, pattern="council"))
         except ThreadNotFoundError:
-            pass
-
-        # Fallback: search across all branches and archive
-        try:
+            if command not in {"show", "chat"}:
+                raise
             return resolve_thread_globally(base, thread_id, pattern="council")
-        except AmbiguousThreadMatch as exc:
-            print_error(f"'{thread_id}' matches multiple threads:")
-            for m in exc.matches:
-                error_console.print(f"  {m.id}  {m.created_at.strftime('%Y-%m-%d %H:%M')}")
-            error_console.print(f"\nBe more specific, e.g.: kd council {command} {exc.matches[0].id}")
-            raise typer.Exit(code=1) from None
-        except ThreadNotFoundError as exc:
-            # Show error with available threads — prefer project threads for topics
-            print_error(f"Thread not found: {thread_id}")
-            available = exc.available
-            if available:
-                error_console.print("\nAvailable council threads:")
-                for t in available[-5:]:
-                    topic = topic_for_thread(base, feature, t.id)
-                    label = f"  {t.id}  {t.created_at.strftime('%Y-%m-%d %H:%M')}"
-                    if topic:
-                        label += f"  {topic}"
-                    error_console.print(label)
-                if len(available) > 5:
-                    error_console.print(f"  ... and {len(available) - 5} more (use `kd council list --all`)")
-            else:
-                print_error("No council threads exist. Use `kd council ask` to start one.")
-            raise typer.Exit(code=1) from None
-
-    # Case 2: no explicit thread_id — try current_thread pointer
-    current = get_current_thread(base, feature)
-    if current is not None:
-        from kingdom.thread import thread_dir
-
-        tdir = thread_dir(base, feature, current)
-        if tdir.exists():
-            meta = resolve_thread(base, feature, current, pattern="council")
-            return ThreadLocation(meta=meta, branch=feature, archived=False)
-        # Stale pointer — fall through
-
-    # Case 3: most recent council thread in project
-    threads = list_threads(base, feature)
-    council_threads = [t for t in threads if t.pattern == "council"]
-    if council_threads:
-        picked = council_threads[-1]
-        typer.echo(f"Using most recent thread: {picked.id}")
-        return ThreadLocation(meta=picked, branch=feature, archived=False)
-
-    # No threads at all
-    print_error("No council threads. Use `kd council ask` to start one.")
+    except AmbiguousThreadMatch as exc:
+        print_error(f"'{thread_id}' matches multiple threads:")
+        for meta in exc.matches:
+            error_console.print(f"  {meta.id}  {meta.created_at:%Y-%m-%d %H:%M}  {topic_for_thread(base, meta.id)}")
+        error_console.print(f"Be more specific, e.g.: kd council {command} {exc.matches[0].id}")
+    except ThreadNotFoundError as exc:
+        print_error(f"Thread not found: {thread_id}")
+        if exc.available:
+            error_console.print("Available council threads:")
+            for meta in exc.available[-5:]:
+                error_console.print(f"  {meta.id}  {meta.created_at:%Y-%m-%d %H:%M}  {topic_for_thread(base, meta.id)}")
+            if len(exc.available) > 5:
+                error_console.print(f"  ... and {len(exc.available) - 5} more (use `kd council list`)")
+        else:
+            print_error("No council threads exist. Use `kd council ask` to start one.")
     raise typer.Exit(code=1)
 
 
-def topic_for_thread(base: Path, feature: str, thread_id: str) -> str:
+def topic_for_thread(base: Path, thread_id: str) -> str:
     """Return the first king message body (truncated) as a topic summary, or empty string."""
     from kingdom.thread import list_messages
 
     try:
-        messages = list_messages(base, feature, thread_id)
+        messages = list_messages(thread_dir(base, thread_id))
     except FileNotFoundError:
         return ""
     for msg in messages:
@@ -249,109 +130,61 @@ def council_ask(
     """
     import re
 
-    from kingdom.thread import add_message, create_thread, thread_dir
+    from kingdom.thread import add_message, create_thread
 
     base = require_project_root()
-    feature = ""
 
     console = Console()
 
-    c = create_council(base, feature, writable=writable, timeout=timeout, phase=phase)
+    c = create_council(base, writable=writable, timeout=timeout, phase=phase)
     timeout = c.timeout
 
     verbose_echo(f"base: {base}")
     verbose_echo(f"members: {', '.join(m.name for m in c.members)}")
     verbose_echo(f"timeout: {timeout}s")
-    verbose_echo(f"logs: {logs_root(base, feature)}")
+    verbose_echo(f"logs: {logs_root(base)}")
 
-    # Parse @mentions from prompt (kin-09c9), ignoring content inside code blocks
-    available_names = {m.name for m in c.members}
+    targets = {to} if to else set()
     if not to and phase != "review":
         prompt_without_code = re.sub(r"```[\s\S]*?```", "", prompt)
-        mentions = re.findall(r"(?<!\w)@(\w+)", prompt_without_code)
-        if mentions:
-            if "all" in mentions:
-                # @all = query everyone, strip @all from prompt
-                prompt = re.sub(r"(?<!\w)@all\b\s*", "", prompt).strip()
-            else:
-                unknown = [m for m in mentions if m not in available_names]
-                if unknown:
-                    print_error(f"Unknown @mention(s): {', '.join(unknown)}")
-                    print_error(f"Available: {', '.join(sorted(available_names))}")
-                    raise typer.Exit(code=1)
-                # Use mentioned members as targets
-                to = mentions[0] if len(mentions) == 1 else None
-                target_members = [m for m in mentions if m in available_names]
-                if len(target_members) > 1:
-                    # Multiple @mentions: filter council to just those members
-                    c.members = [m for m in c.members if m.name in set(target_members)]
+        targets = set(re.findall(r"(?<!\w)@(\w+)", prompt_without_code))
+        if "all" in targets:
+            targets.clear()
+            prompt = re.sub(r"(?<!\w)@all\b\s*", "", prompt).strip()
 
-    # Validate --to target
-    member = None
-    if to:
-        member = c.get_member(to)
-        if member is None:
-            print_error(f"Unknown member: {to}")
-            print_error(f"Available: {', '.join(sorted(available_names))}")
+    if targets:
+        available = {m.name for m in c.members}
+        unknown = targets - available
+        if unknown:
+            label = "Unknown member" if to else "Unknown @mention(s)"
+            print_error(f"{label}: {', '.join(sorted(unknown))}")
+            print_error(f"Available: {', '.join(sorted(available))}")
             raise typer.Exit(code=1)
-
-    # Determine thread: new by default, or continue current
-    current = get_current_thread(base, feature)
+        c.members = [m for m in c.members if m.name in targets]
+    member_names = [m.name for m in c.members]
+    target = ",".join(member_names) if targets else "all"
 
     if continue_thread:
-        # --continue: reuse existing thread, error if none exists
-        if current is None or not thread_dir(base, feature, current).exists():
+        current = get_current_thread(base)
+        if current is None or not thread_dir(base, current).exists():
             print_error("No active council thread for this session. Drop --continue to start a new one.")
             raise typer.Exit(code=1)
         thread_id = current
-        start_new = False
     else:
-        # Default: always start a new thread
-        start_new = True
         thread_id = f"council-{secrets.token_hex(2)}"
-        if to:
-            member_names = [to]
-        else:
-            member_names = [m.name for m in c.members]
-        create_thread(base, feature, thread_id, ["king", *member_names], "council", phase=phase)
-        set_current_thread(base, feature, thread_id)
+        create_thread(base, thread_id, ["king", *member_names], "council", phase=phase)
+        set_current_thread(base, thread_id)
 
-    tdir = thread_dir(base, feature, thread_id)
-    verbose_echo(f"thread: {thread_id} ({'new' if start_new else 'continuing'})")
+    tdir = thread_dir(base, thread_id)
+    verbose_echo(f"thread: {thread_id} ({'continuing' if continue_thread else 'new'})")
     verbose_echo(f"thread dir: {tdir}")
 
     # Write king's message to thread
-    target = to or "all"
-    add_message(base, feature, thread_id, from_="king", to=target, body=prompt)
+    add_message(tdir, from_="king", to=target, body=prompt)
 
-    # --json mode: batch query (always sync, no streaming)
     if json_output:
-        if to and member:
-            response = member.query(prompt, timeout)
-            responses = {to: response}
-            add_message(
-                base,
-                feature,
-                thread_id,
-                from_=to,
-                to="king",
-                body=response.thread_body(),
-                **response.thread_metadata(),
-            )
-        else:
-            responses = query_with_progress(c, prompt, json_output, console)
-            for name, resp in responses.items():
-                add_message(
-                    base,
-                    feature,
-                    thread_id,
-                    from_=name,
-                    to="king",
-                    body=resp.thread_body(),
-                    **resp.thread_metadata(),
-                )
-
-        c.save_sessions(base, feature)
+        responses = c.query_to_thread(prompt, base, thread_id)
+        c.save_sessions(base)
 
         output = {
             "thread_id": thread_id,
@@ -374,30 +207,27 @@ def council_ask(
         return
 
     # --async mode: dispatch agents in background, then watch
+    member_names_str = ", ".join(member_names)
+    console.print(f"[dim]Thread: {thread_id}[/dim]")
+    console.print(f"[dim]Querying: {member_names_str}...[/dim]\n")
     if async_mode:
-        member_names_str = to if to else ", ".join(m.name for m in c.members)
-        console.print(f"[dim]Thread: {thread_id}[/dim]")
-        console.print(f"[dim]Querying: {member_names_str}...[/dim]\n")
-
         worker_cmd = [
             sys.executable,
             "-m",
             "kingdom.council.worker",
             "--base",
             str(base),
-            "--feature",
-            feature,
             "--thread-id",
             thread_id,
             "--prompt",
             prompt,
             "--timeout",
-            str(timeout if timeout is not None else c.timeout),
+            str(timeout),
             "--phase",
             phase,
         ]
-        if to:
-            worker_cmd.extend(["--to", to])
+        if target != "all":
+            worker_cmd.extend(["--to", target])
         if writable:
             worker_cmd.append("--writable")
 
@@ -414,43 +244,14 @@ def council_ask(
             return
 
         # Fall through to watch — poll thread dir and render panels as they arrive
-        ask_expected = {to} if to else {m.name for m in c.members}
-        watch_thread(thread_id=thread_id, timeout=timeout + 30, expected=ask_expected)
+        watch_thread(thread_id=thread_id, timeout=timeout + 30)
         return
 
-    # Default: block in-process until all responses arrive
-    member_names_str = to if to else ", ".join(m.name for m in c.members)
-    console.print(f"[dim]Thread: {thread_id}[/dim]")
-    console.print(f"[dim]Querying: {member_names_str}...[/dim]\n")
-
-    if to and member:
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console,
-            transient=True,
-        ) as progress:
-            task = progress.add_task(f"Querying {to}...", total=None)
-            response = member.query(prompt, timeout)
-            progress.update(task, description="Done")
-        add_message(
-            base,
-            feature,
-            thread_id,
-            from_=to,
-            to="king",
-            body=response.thread_body(),
-            **response.thread_metadata(),
-        )
+    def on_response(name, response):
         render_response(response, console)
-    else:
 
-        def on_response(name, response):
-            render_response(response, console)
-
-        c.query_to_thread(prompt, base, feature, thread_id, callback=on_response)
-
-    c.save_sessions(base, feature)
+    c.query_to_thread(prompt, base, thread_id, callback=on_response)
+    c.save_sessions(base)
 
 
 def detect_base_branch() -> str:
@@ -594,9 +395,8 @@ def council_reset(
 ) -> None:
     """Clear council member sessions. Use --member to reset a single member."""
     base = require_project_root()
-    feature = ""
 
-    c = create_council(base, feature)
+    c = create_council(base)
 
     if member_name:
         m = c.get_member(member_name)
@@ -608,14 +408,14 @@ def council_reset(
         if not force:
             typer.confirm(f"Clear session for {member_name}?", abort=True)
         m.reset_session()
-        c.save_sessions(base, feature)
+        c.save_sessions(base)
         typer.echo(f"Session cleared for {member_name}")
     else:
         if not force:
             member_names = ", ".join(sorted(mem.name for mem in c.members))
             typer.confirm(f"Clear all council sessions ({member_names})?", abort=True)
         c.reset_sessions()
-        c.save_sessions(base, feature)
+        c.save_sessions(base)
         typer.echo("All sessions cleared")
 
 
@@ -667,18 +467,17 @@ def council_show(
     show_all: Annotated[bool, typer.Option("--all", help="Show full thread history.")] = False,
 ) -> None:
     """Display a council thread's message history."""
-    from kingdom.thread import list_messages_from_dir, thread_dir_for_location
+    from kingdom.thread import list_messages, thread_dir_for_location
 
     base = require_project_root()
-    feature = ""
     console = Console()
 
     # Resolve via archive-aware location lookup
-    loc = resolve_council_thread_location(base, feature, thread_id, command="show")
+    loc = resolve_council_thread_location(base, thread_id, command="show")
     resolved_id = loc.meta.id
 
     tdir = thread_dir_for_location(base, loc)
-    messages = list_messages_from_dir(tdir)
+    messages = list_messages(tdir)
     if not messages:
         if loc.archived:
             print_error(f"Thread {resolved_id}: no messages (archived from {loc.branch}).")
@@ -742,17 +541,16 @@ def council_list(
         MEMBER_RESPONDED,
         MEMBER_RUNNING,
         MEMBER_TIMED_OUT,
+        ThreadLocation,
         list_all_threads,
         list_messages,
-        list_messages_from_dir,
         list_threads,
+        round_status,
         thread_dir_for_location,
-        thread_response_status,
     )
 
     base = require_project_root()
-    feature = ""
-    current = get_current_thread(base, feature)
+    current = get_current_thread(base)
     console = Console()
 
     state_symbols = {
@@ -763,143 +561,64 @@ def council_list(
         MEMBER_PENDING: ("[dim]\u2026[/dim]", "pending"),
     }
 
-    if show_all:
-        # Show threads across all branches and archive
-        all_locs = list_all_threads(base, pattern="council")
-        if not all_locs:
-            if output_json:
-                typer.echo("[]")
-            else:
-                typer.echo('No council threads found. Start one with `kd council ask "prompt"`.')
-            return
+    locations = (
+        list_all_threads(base, pattern="council")
+        if show_all
+        else [ThreadLocation(t) for t in list_threads(base) if t.pattern == "council"]
+    )
+    if not locations and not output_json:
+        typer.echo('No council threads. Start one with `kd council ask "prompt"`.')
+        return
 
+    data = []
+    for loc in locations:
+        t = loc.meta
+        tdir = thread_dir_for_location(base, loc)
+        messages = list_messages(tdir)
+        first = next((msg for msg in messages if msg.from_ == "king"), None)
+        title = first.body.strip().split("\n", 1)[0] if first else ""
+        topic = title[:60] + ("…" if len(title) > 60 else "")
+        is_current = loc.branch is None and t.id == current
+        members = {}
+        if not show_all:
+            status = round_status(tdir, t, messages)
+            members = {name: ms.state for name, ms in sorted(status.member_states.items())}
         if output_json:
-            data = []
-            for loc in all_locs:
-                t = loc.meta
-                tdir = thread_dir_for_location(base, loc)
-                messages = list_messages_from_dir(tdir)
-                topic = ""
-                for msg in messages:
-                    if msg.from_ == "king":
-                        first_line = msg.body.strip().split("\n", 1)[0]
-                        topic = first_line[:60] + ("\u2026" if len(first_line) > 60 else "")
-                        break
-                data.append(
-                    {
-                        "id": t.id,
-                        "created_at": t.created_at.isoformat(),
-                        "message_count": len(messages),
-                        "topic": topic,
-                        "current": not loc.archived and t.id == current,
-                        "branch": loc.branch,
-                        "archived": loc.archived,
-                    }
-                )
-            typer.echo(json.dumps(data, indent=2))
-            return
-
-        for loc in all_locs:
-            t = loc.meta
-            marker = "[bold] *[/bold]" if (not loc.archived and t.id == current) else ""
-            created = t.created_at.strftime("%Y-%m-%d %H:%M")
-
-            # Get topic from thread directory
-            tdir = thread_dir_for_location(base, loc)
-            messages = list_messages_from_dir(tdir)
-            msg_count = len(messages)
-            topic = ""
-            for msg in messages:
-                if msg.from_ == "king":
-                    first_line = msg.body.strip().split("\n", 1)[0]
-                    topic = first_line[:60] + ("\u2026" if len(first_line) > 60 else "")
-                    break
-
-            # Branch / archived label
-            if loc.archived:
-                branch_label = f"  [yellow]\\[archived — {loc.branch}][/yellow]"
+            row = {
+                "id": t.id,
+                "created_at": t.created_at.isoformat(),
+                "message_count": len(messages),
+                "topic": topic,
+                "current": is_current,
+            }
+            if show_all:
+                row.update(branch=loc.branch, archived=loc.archived)
             else:
-                branch_label = f"  [dim]\\[{loc.branch or 'project'}][/dim]"
+                row["members"] = members
+            data.append(row)
+            continue
 
-            count_str = f"[dim]{msg_count} msg{'s' if msg_count != 1 else ''}[/dim]"
-            console.print(f"[bold]{t.id}[/bold]  [dim]{created}[/dim]  {count_str}{branch_label}{marker}")
-            if topic:
-                console.print(f"  {topic}")
-            console.print()
-    else:
-        # Default: project threads only
-        threads = list_threads(base, feature)
-        council_threads = [t for t in threads if t.pattern == "council"]
+        marker = "[bold] *[/bold]" if is_current else ""
+        label = ""
+        if show_all:
+            label = (
+                f"  [yellow]\\[archived — {loc.branch}][/yellow]"
+                if loc.archived
+                else f"  [dim]\\[{loc.branch or 'project'}][/dim]"
+            )
+        count = f"[dim]{len(messages)} msg{'s' if len(messages) != 1 else ''}[/dim]"
+        console.print(f"[bold]{t.id}[/bold]  [dim]{t.created_at:%Y-%m-%d %H:%M}[/dim]  {count}{label}{marker}")
+        if topic:
+            console.print(f"  {topic}", markup=False)
+        if members:
+            console.print("  " + "  ".join(f"{state_symbols[state][0]} {name}" for name, state in members.items()))
+        console.print()
 
-        if not council_threads:
-            if output_json:
-                typer.echo("[]")
-            else:
-                typer.echo('No council threads. Start one with `kd council ask "prompt"`.')
-            return
-
-        if output_json:
-            data = []
-            for t in council_threads:
-                messages = list_messages(base, feature, t.id)
-                topic = ""
-                for msg in messages:
-                    if msg.from_ == "king":
-                        first_line = msg.body.strip().split("\n", 1)[0]
-                        topic = first_line[:60] + ("\u2026" if len(first_line) > 60 else "")
-                        break
-                status = thread_response_status(base, feature, t.id)
-                members = {}
-                for name in sorted(status.member_states):
-                    ms = status.member_states[name]
-                    members[name] = ms.state
-                data.append(
-                    {
-                        "id": t.id,
-                        "created_at": t.created_at.isoformat(),
-                        "message_count": len(messages),
-                        "topic": topic,
-                        "current": t.id == current,
-                        "members": members,
-                    }
-                )
-            typer.echo(json.dumps(data, indent=2))
-            return
-
-        for t in council_threads:
-            marker = "[bold] *[/bold]" if t.id == current else ""
-            created = t.created_at.strftime("%Y-%m-%d %H:%M")
-
-            # Get topic from first king message
-            messages = list_messages(base, feature, t.id)
-            msg_count = len(messages)
-            topic = ""
-            for msg in messages:
-                if msg.from_ == "king":
-                    first_line = msg.body.strip().split("\n", 1)[0]
-                    topic = first_line[:60] + ("\u2026" if len(first_line) > 60 else "")
-                    break
-
-            # Get per-member status
-            status = thread_response_status(base, feature, t.id)
-            member_parts = []
-            for name in sorted(status.member_states):
-                ms = status.member_states[name]
-                symbol, _label = state_symbols.get(ms.state, ("?", "unknown"))
-                member_parts.append(f"{symbol} {name}")
-            members_str = "  ".join(member_parts) if member_parts else ""
-
-            count_str = f"[dim]{msg_count} msg{'s' if msg_count != 1 else ''}[/dim]"
-            console.print(f"[bold]{t.id}[/bold]  [dim]{created}[/dim]  {count_str}{marker}")
-            if topic:
-                console.print(f"  {topic}")
-            if members_str:
-                console.print(f"  {members_str}")
-            console.print()
-
-        # Print legend explaining the status symbols
-        legend_parts = [f"{sym} {label}" for sym, label in state_symbols.values()]
-        console.print(f"[dim]{' '.join(legend_parts)}[/dim]")
+    if output_json:
+        typer.echo(json.dumps(data, indent=2))
+    elif not show_all:
+        legend = " ".join(f"{symbol} {label}" for symbol, label in state_symbols.values())
+        console.print(f"[dim]{legend}[/dim]")
 
 
 @council_app.command("status", help="Show response status for council threads.")
@@ -913,7 +632,6 @@ def council_status(
     from kingdom.thread import list_threads, thread_response_status
 
     base = require_project_root()
-    feature = ""
 
     def thread_status_to_dict(ts: ThreadStatus) -> dict:
         members = {}
@@ -932,7 +650,7 @@ def council_status(
         }
 
     if all_threads:
-        threads = list_threads(base, feature)
+        threads = list_threads(base)
         council_threads = [t for t in threads if t.pattern == "council"]
         if not council_threads:
             if output_json:
@@ -943,27 +661,27 @@ def council_status(
         if output_json:
             data = []
             for t in council_threads:
-                status = thread_response_status(base, feature, t.id)
+                status = thread_response_status(base, t.id)
                 data.append(thread_status_to_dict(status))
             typer.echo(json.dumps(data, indent=2))
             return
         for t in council_threads:
-            status = thread_response_status(base, feature, t.id)
-            print_thread_status(status, base, feature, verbose)
+            status = thread_response_status(base, t.id)
+            print_thread_status(status, base, verbose)
             typer.echo()
         return
 
     # Single thread mode
-    thread_id = resolve_council_thread_id(base, feature, thread_id, command="status")
+    thread_id = resolve_council_thread_location(base, thread_id, command="status").meta.id
 
-    status = thread_response_status(base, feature, thread_id)
+    status = thread_response_status(base, thread_id)
     if output_json:
         typer.echo(json.dumps(thread_status_to_dict(status), indent=2))
         return
-    print_thread_status(status, base, feature, verbose)
+    print_thread_status(status, base, verbose)
 
 
-def print_thread_status(status: ThreadStatus, base: Path, feature: str, verbose: bool = False) -> None:
+def print_thread_status(status: ThreadStatus, base: Path, verbose: bool = False) -> None:
     """Print response status for a single thread with rich per-member states."""
     from kingdom.thread import (
         MEMBER_ERRORED,
@@ -991,7 +709,7 @@ def print_thread_status(status: ThreadStatus, base: Path, feature: str, verbose:
     console.print(f"{status.thread_id}  [{state_label}]")
 
     if verbose:
-        tdir = thread_dir(base, feature, status.thread_id)
+        tdir = thread_dir(base, status.thread_id)
         console.print(f"  [dim]thread: {tdir.relative_to(base)}[/dim]")
 
     STATE_STYLES = {
@@ -1011,7 +729,7 @@ def print_thread_status(status: ThreadStatus, base: Path, feature: str, verbose:
             line += f"  [dim]{err_preview}[/dim]"
 
         if verbose:
-            log_file = logs_root(base, feature) / f"council-{name}.log"
+            log_file = logs_root(base) / f"council-{name}.log"
             if log_file.exists():
                 line += f"  [dim]log={log_file.relative_to(base)}[/dim]"
 
@@ -1021,7 +739,6 @@ def print_thread_status(status: ThreadStatus, base: Path, feature: str, verbose:
 def watch_thread(
     thread_id: str | None = None,
     timeout: int = 300,
-    expected: set[str] | None = None,
 ) -> None:
     """Core watch logic — poll a thread, tail stream files, and render responses.
 
@@ -1032,7 +749,6 @@ def watch_thread(
     Args:
         thread_id: Thread to watch (defaults to current).
         timeout: Max seconds to wait.
-        expected: If set, only wait for these members instead of all thread members.
     """
     from rich.live import Live
     from rich.text import Text
@@ -1040,24 +756,20 @@ def watch_thread(
     from kingdom.agent import resolve_all_agents
     from kingdom.config import load_config
     from kingdom.council.base import AgentResponse
-    from kingdom.thread import get_thread, list_messages, thread_dir
+    from kingdom.thread import list_messages, round_status
     from kingdom.tui.poll import tail_stream_file
 
     base = require_project_root()
-    feature = ""
     console = Console()
 
     # Resolve thread_id
-    thread_id = resolve_council_thread_id(base, feature, thread_id, command="watch")
+    meta = resolve_council_thread_location(base, thread_id, command="watch").meta
+    thread_id = meta.id
 
-    tdir = thread_dir(base, feature, thread_id)
+    tdir = thread_dir(base, thread_id)
 
-    # Use caller-provided expected set, or fall back to thread metadata
-    if expected is not None:
-        expected_members = expected
-    else:
-        meta = get_thread(base, feature, thread_id)
-        expected_members = {m for m in meta.members if m != "king"}
+    messages = list_messages(tdir)
+    expected_members = round_status(tdir, meta, messages).expected
 
     member_backends: dict[str, str] = {}
     try:
@@ -1080,7 +792,6 @@ def watch_thread(
     responded_members: set[str] = set()
 
     # Find the most recent king ask so we only consider responses to it
-    messages = list_messages(base, feature, thread_id)
     last_ask_seq = 0
     for msg in messages:
         if msg.from_ == "king":
@@ -1168,7 +879,7 @@ def watch_thread(
                 read_stream_files()
 
                 # Check for finalized messages
-                messages = list_messages(base, feature, thread_id)
+                messages = list_messages(tdir)
                 for msg in messages:
                     if msg.sequence in seen_sequences:
                         continue
@@ -1218,45 +929,32 @@ def council_retry(
 
     Uses the original prompt from the most recent king message in the thread.
     """
-    from kingdom.thread import MEMBER_RESPONDED, get_thread, list_messages, thread_response_status
+    from kingdom.thread import MEMBER_RESPONDED, list_messages, round_status
 
     base = require_project_root()
-    feature = ""
     console = Console()
 
     # Resolve thread_id
-    thread_id = resolve_council_thread_id(base, feature, thread_id, command="retry")
+    meta = resolve_council_thread_location(base, thread_id, command="retry").meta
+    thread_id = meta.id
+    tdir = thread_dir(base, thread_id)
+    messages = list_messages(tdir)
 
-    meta = get_thread(base, feature, thread_id)
-    all_members = {m for m in meta.members if m != "king"}
-    messages = list_messages(base, feature, thread_id)
-
-    # Find the most recent king message (the prompt to retry)
-    last_king_msg = None
-    for msg in messages:
-        if msg.from_ == "king":
-            last_king_msg = msg
+    last_king_msg = next((msg for msg in reversed(messages) if msg.from_ == "king"), None)
     if last_king_msg is None:
         print_error('No king message found in thread. Send one first with `kd council ask "prompt"`.')
         raise typer.Exit(code=1)
 
     prompt = last_king_msg.body
 
-    # Derive expected members from the last ask's target (not thread-level members)
-    if last_king_msg.to == "all":
-        expected = all_members
-    else:
-        # Single or comma-separated targets
-        expected = {t.strip() for t in last_king_msg.to.split(",") if t.strip() != "king"} & all_members
-
-    status = thread_response_status(base, feature, thread_id)
-    failed = {name for name in expected if status.member_states[name].state != MEMBER_RESPONDED}
+    status = round_status(tdir, meta, messages)
+    failed = {name for name, member in status.member_states.items() if member.state != MEMBER_RESPONDED}
     if not failed:
         typer.echo("All members responded successfully. Nothing to retry.")
         return
 
     # Set up council filtered to failed members only
-    c = create_council(base, feature, timeout=timeout, phase=meta.phase)
+    c = create_council(base, timeout=timeout, phase=meta.phase)
     c.members = [m for m in c.members if m.name in failed]
 
     if not c.members:
@@ -1270,8 +968,8 @@ def council_retry(
     def on_response(name, response):
         render_response(response, console)
 
-    c.query_to_thread(prompt, base, feature, thread_id, callback=on_response)
-    c.save_sessions(base, feature)
+    c.query_to_thread(prompt, base, thread_id, callback=on_response)
+    c.save_sessions(base)
 
 
 def render_response(response, console):
@@ -1290,25 +988,6 @@ def render_response(response, console):
     console.print(Markdown(f"## {response.name}\n\n{content}"))
     console.print(f"[dim]{format_elapsed(response.elapsed)}[/dim]", justify="right")
     console.print()
-
-
-def query_with_progress(council, prompt, json_output, console):
-    """Query with spinner showing member progress."""
-    if json_output:
-        # No spinner for JSON output
-        return council.query(prompt)
-
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=console,
-        transient=True,
-    ) as progress:
-        task = progress.add_task("Querying council members...", total=None)
-        responses = council.query(prompt)
-        progress.update(task, description="Done")
-
-    return responses
 
 
 # ---------------------------------------------------------------------------
@@ -1343,22 +1022,21 @@ def council_chat(
     Creates a new thread by default, or opens an existing one by ID.
     """
     from kingdom.config import load_config
-    from kingdom.thread import create_thread
+    from kingdom.thread import create_thread, thread_dir_for_location
 
     base = require_project_root()
-    feature = ""
     cfg = load_config(base)
 
     if thread_id:
         # Use archive-aware resolution
-        loc = resolve_council_thread_location(base, feature, thread_id, command="chat")
+        loc = resolve_council_thread_location(base, thread_id, command="chat")
         if loc.archived:
             # Archived threads are read-only — show full history instead of TUI
-            from kingdom.thread import list_messages_from_dir, thread_dir_for_location
+            from kingdom.thread import list_messages
 
             console = Console()
             tdir = thread_dir_for_location(base, loc)
-            messages = list_messages_from_dir(tdir)
+            messages = list_messages(tdir)
             if not messages:
                 print_error(f"Thread {loc.meta.id}: no messages.")
                 raise typer.Exit(code=1)
@@ -1370,15 +1048,16 @@ def council_chat(
                 print_turn(console, turn_msgs, i + 1, len(turns))
             return
         tid = loc.meta.id
-        feature = loc.branch
-        if not feature:
-            set_current_thread(base, feature, tid)
+        directory = thread_dir_for_location(base, loc)
+        if loc.branch is None:
+            set_current_thread(base, tid)
     else:
         # Default: new thread (same as ask)
         tid = f"council-{secrets.token_hex(2)}"
         member_names = cfg.council.members or list(cfg.agents)
-        create_thread(base, feature, tid, ["king", *member_names], "council")
-        set_current_thread(base, feature, tid)
+        create_thread(base, tid, ["king", *member_names], "council")
+        set_current_thread(base, tid)
+        directory = thread_dir(base, tid)
 
     from kingdom.tui.app import ChatApp
     from kingdom.tui.terminal import in_tmux_control_mode
@@ -1398,7 +1077,7 @@ def council_chat(
         use_ansi = False
 
     app_instance = ChatApp(
-        base=base, branch=feature, thread_id=tid, debug_streams=debug, writable=writable, ansi_color=use_ansi
+        base=base, directory=directory, thread_id=tid, debug_streams=debug, writable=writable, ansi_color=use_ansi
     )
 
     try:
@@ -1411,6 +1090,6 @@ def council_chat(
         typer.echo("TUI crashed with a color rendering error. Retrying with ANSI color mode...")
         typer.echo("Hint: run with --color ansi to skip auto-detection, or --color none to disable colors.")
         app_instance = ChatApp(
-            base=base, branch=feature, thread_id=tid, debug_streams=debug, writable=writable, ansi_color=True
+            base=base, directory=directory, thread_id=tid, debug_streams=debug, writable=writable, ansi_color=True
         )
         app_instance.run()

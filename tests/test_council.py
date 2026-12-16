@@ -13,6 +13,7 @@ from kingdom.config import DEFAULT_AGENTS
 from kingdom.council.base import AgentResponse, CouncilMember
 from kingdom.council.council import Council
 from kingdom.session import get_agent_state, update_agent_state
+from kingdom.thread import thread_dir
 
 PREAMBLE = CouncilMember.COUNCIL_PREAMBLE
 
@@ -56,7 +57,7 @@ class TestCouncilMemberPermissions:
         member = make_member("codex")
         cmd = member.build_command("hello world")
         assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
-        assert "disk-full-read-access" in " ".join(cmd)
+        assert cmd[1:3] == ["--sandbox", "read-only"]
 
 
 class TestClaudeMember:
@@ -91,7 +92,7 @@ class TestCodexMember:
         member = make_member("codex")
         cmd = member.build_command("hello world")
         assert cmd[0] == "codex"
-        assert "disk-full-read-access" in " ".join(cmd)
+        assert cmd[1:3] == ["--sandbox", "read-only"]
         assert PREAMBLE + "hello world" in cmd
         assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
 
@@ -101,6 +102,7 @@ class TestCodexMember:
         member.session_id = "thread-123"
         cmd = member.build_command("hello")
         assert "resume" in cmd
+        assert cmd[1:3] == ["--sandbox", "read-only"]
         assert "thread-123" in cmd
         assert PREAMBLE + "hello" in cmd
 
@@ -360,13 +362,12 @@ class TestCouncilMemberProcessHandle:
             proc.terminate.assert_called_once()
 
     def test_pid_written_to_agent_state(self, tmp_path: Path) -> None:
-        """When base/branch set, PID should be written to AgentState."""
+        """When base set, PID should be written to AgentState."""
         branch = "test-branch"
         ensure_branch_layout(tmp_path, branch)
 
         member = make_member("claude")
         member.base = tmp_path
-        member.branch = branch
 
         proc = mock_popen(stdout='{"result": "ok"}\n')
         proc.pid = 12345
@@ -374,14 +375,13 @@ class TestCouncilMemberProcessHandle:
         with patch("kingdom.council.base.subprocess.Popen", return_value=proc):
             member.query("test", timeout=30)
 
-        state = get_agent_state(tmp_path, branch, "claude")
+        state = get_agent_state(tmp_path, "claude")
         assert state.pid == 12345
 
-    def test_pid_not_written_without_base_branch(self) -> None:
-        """Without base/branch, query should still work without writing PID."""
+    def test_pid_not_written_without_base(self) -> None:
+        """Without base, query should still work without writing PID."""
         member = make_member("claude")
         assert member.base is None
-        assert member.branch is None
 
         proc = mock_popen(stdout='{"result": "ok"}\n')
 
@@ -692,18 +692,15 @@ class TestPromptMerging:
         assert prompt == CouncilMember.COUNCIL_PREAMBLE + "hello"
 
 
-BRANCH = "feature/test-council"
-
-
 class TestCouncilSessions:
     """Tests for council load/save sessions using agent state."""
 
     def test_load_sessions_reads_agent_state(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", resume_id="sess-abc")
-        update_agent_state(project, BRANCH, "codex", resume_id="thread-123")
+        update_agent_state(project, "claude", resume_id="sess-abc")
+        update_agent_state(project, "codex", resume_id="thread-123")
 
         council = Council.create(base=project)
-        council.load_sessions(project, BRANCH)
+        council.load_sessions(project)
 
         claude = council.get_member("claude")
         codex = council.get_member("codex")
@@ -712,7 +709,7 @@ class TestCouncilSessions:
 
     def test_load_sessions_no_state_leaves_none(self, project: Path) -> None:
         council = Council.create(base=project)
-        council.load_sessions(project, BRANCH)
+        council.load_sessions(project)
 
         for member in council.members:
             assert member.session_id is None
@@ -722,33 +719,33 @@ class TestCouncilSessions:
         council.get_member("claude").session_id = "sess-new"
         council.get_member("codex").session_id = "thread-new"
 
-        council.save_sessions(project, BRANCH)
+        council.save_sessions(project)
 
-        claude_state = get_agent_state(project, BRANCH, "claude")
-        codex_state = get_agent_state(project, BRANCH, "codex")
+        claude_state = get_agent_state(project, "claude")
+        codex_state = get_agent_state(project, "codex")
         assert claude_state.resume_id == "sess-new"
         assert codex_state.resume_id == "thread-new"
 
     def test_save_sessions_clears_resume_id(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", resume_id="old-sess")
+        update_agent_state(project, "claude", resume_id="old-sess")
 
         council = Council.create(base=project)
-        council.load_sessions(project, BRANCH)
+        council.load_sessions(project)
         council.reset_sessions()
-        council.save_sessions(project, BRANCH)
+        council.save_sessions(project)
 
-        state = get_agent_state(project, BRANCH, "claude")
+        state = get_agent_state(project, "claude")
         assert state.resume_id is None
 
     def test_save_preserves_other_agent_state_fields(self, project: Path) -> None:
-        update_agent_state(project, BRANCH, "claude", status="working", resume_id="old", ticket="042")
+        update_agent_state(project, "claude", status="working", resume_id="old", ticket="042")
 
         council = Council.create(base=project)
-        council.load_sessions(project, BRANCH)
+        council.load_sessions(project)
         council.get_member("claude").session_id = "new-sess"
-        council.save_sessions(project, BRANCH)
+        council.save_sessions(project)
 
-        state = get_agent_state(project, BRANCH, "claude")
+        state = get_agent_state(project, "claude")
         assert state.resume_id == "new-sess"
         assert state.status == "working"
         assert state.ticket == "042"
@@ -756,10 +753,10 @@ class TestCouncilSessions:
     def test_roundtrip_load_save_load(self, project: Path) -> None:
         council = Council.create(base=project)
         council.get_member("claude").session_id = "sess-rt"
-        council.save_sessions(project, BRANCH)
+        council.save_sessions(project)
 
         council2 = Council.create(base=project)
-        council2.load_sessions(project, BRANCH)
+        council2.load_sessions(project)
         assert council2.get_member("claude").session_id == "sess-rt"
 
 
@@ -770,7 +767,7 @@ class TestQueryToThread:
         from kingdom.thread import create_thread, list_messages
 
         thread_id = "council-test"
-        create_thread(project, BRANCH, thread_id, ["king", "claude", "codex"], "council")
+        create_thread(project, thread_id, ["king", "claude", "codex"], "council")
 
         council = Council.create(base=project)
 
@@ -778,10 +775,10 @@ class TestQueryToThread:
             mock_cls.side_effect = lambda *a, **kw: mock_popen(
                 stdout='{"result": "test response", "modelUsage": {"claude-opus-4-8": {}}}\n'
             )
-            responses = council.query_to_thread("test prompt", project, BRANCH, thread_id)
+            responses = council.query_to_thread("test prompt", project, thread_id)
 
         assert len(responses) == 2
-        messages = list_messages(project, BRANCH, thread_id)
+        messages = list_messages(thread_dir(project, thread_id))
         # 2 response messages (one per member)
         assert len(messages) == 2
         senders = {m.from_ for m in messages}
@@ -801,7 +798,7 @@ class TestQueryToThread:
         from kingdom.thread import create_thread
 
         thread_id = "council-cb"
-        create_thread(project, BRANCH, thread_id, ["king", "claude", "codex"], "council")
+        create_thread(project, thread_id, ["king", "claude", "codex"], "council")
 
         council = Council.create(base=project)
 
@@ -812,7 +809,7 @@ class TestQueryToThread:
 
         with patch("kingdom.council.base.subprocess.Popen") as mock_cls:
             mock_cls.side_effect = lambda *a, **kw: mock_popen(stdout='{"result": "ok"}\n')
-            council.query_to_thread("test", project, BRANCH, thread_id, callback=on_response)
+            council.query_to_thread("test", project, thread_id, callback=on_response)
 
         assert len(callback_calls) == 2
         assert set(callback_calls) == {"claude", "codex"}
@@ -821,19 +818,19 @@ class TestQueryToThread:
         from kingdom.thread import create_thread, list_messages
 
         thread_id = "council-err"
-        create_thread(project, BRANCH, thread_id, ["king", "claude", "codex"], "council")
+        create_thread(project, thread_id, ["king", "claude", "codex"], "council")
 
         council = Council.create(base=project)
 
         with patch("kingdom.council.base.subprocess.Popen", side_effect=FileNotFoundError()):
-            responses = council.query_to_thread("test", project, BRANCH, thread_id)
+            responses = council.query_to_thread("test", project, thread_id)
 
         # All should have errors
         for resp in responses.values():
             assert resp.error is not None
 
         # All should still be written to thread
-        messages = list_messages(project, BRANCH, thread_id)
+        messages = list_messages(thread_dir(project, thread_id))
         assert len(messages) == 2
 
 
@@ -845,7 +842,7 @@ class TestCouncilWorker:
         from kingdom.thread import create_thread, list_messages
 
         thread_id = "council-work"
-        create_thread(project, BRANCH, thread_id, ["king", "claude", "codex"], "council")
+        create_thread(project, thread_id, ["king", "claude", "codex"], "council")
 
         with patch("kingdom.council.base.subprocess.Popen") as mock_cls:
             mock_cls.side_effect = lambda *a, **kw: mock_popen(stdout='{"result": "worker response"}\n')
@@ -853,8 +850,6 @@ class TestCouncilWorker:
                 [
                     "--base",
                     str(project),
-                    "--feature",
-                    BRANCH,
                     "--thread-id",
                     thread_id,
                     "--prompt",
@@ -864,7 +859,7 @@ class TestCouncilWorker:
                 ]
             )
 
-        messages = list_messages(project, BRANCH, thread_id)
+        messages = list_messages(thread_dir(project, thread_id))
         assert len(messages) == 2
         senders = {m.from_ for m in messages}
         assert senders == {"claude", "codex"}
@@ -874,7 +869,7 @@ class TestCouncilWorker:
         from kingdom.thread import create_thread, list_messages
 
         thread_id = "council-single"
-        create_thread(project, BRANCH, thread_id, ["king", "codex"], "council")
+        create_thread(project, thread_id, ["king", "codex"], "council")
 
         with patch("kingdom.council.base.subprocess.Popen") as mock_cls:
             mock_cls.return_value = mock_popen(stdout='{"result": "codex says hi"}\n')
@@ -882,8 +877,6 @@ class TestCouncilWorker:
                 [
                     "--base",
                     str(project),
-                    "--feature",
-                    BRANCH,
                     "--thread-id",
                     thread_id,
                     "--prompt",
@@ -895,7 +888,7 @@ class TestCouncilWorker:
                 ]
             )
 
-        messages = list_messages(project, BRANCH, thread_id)
+        messages = list_messages(thread_dir(project, thread_id))
         assert len(messages) == 1
         assert messages[0].from_ == "codex"
 
@@ -908,7 +901,7 @@ class TestCouncilWorker:
         config_path = project / ".kd" / "config.json"
         config_path.write_text(json.dumps({"council": {"members": ["claude"], "review_members": ["codex"]}}))
         thread_id = "review-worker"
-        create_thread(project, BRANCH, thread_id, ["king", "codex"], "council", phase="review")
+        create_thread(project, thread_id, ["king", "codex"], "council", phase="review")
 
         with patch("kingdom.council.base.subprocess.Popen") as mock_cls:
             mock_cls.return_value = mock_popen(stdout='{"result": "reviewed"}\n')
@@ -916,8 +909,6 @@ class TestCouncilWorker:
                 [
                     "--base",
                     str(project),
-                    "--feature",
-                    BRANCH,
                     "--thread-id",
                     thread_id,
                     "--prompt",
@@ -927,7 +918,7 @@ class TestCouncilWorker:
                 ]
             )
 
-        assert [message.from_ for message in list_messages(project, BRANCH, thread_id)] == ["codex"]
+        assert [message.from_ for message in list_messages(thread_dir(project, thread_id))] == ["codex"]
 
     def test_worker_unknown_member_exits(self, project: Path) -> None:
         from kingdom.council.worker import main
@@ -937,8 +928,6 @@ class TestCouncilWorker:
                 [
                     "--base",
                     str(project),
-                    "--feature",
-                    BRANCH,
                     "--thread-id",
                     "council-err",
                     "--prompt",
@@ -956,7 +945,7 @@ class TestCouncilWorker:
         from kingdom.thread import create_thread
 
         thread_id = "council-writable"
-        create_thread(project, BRANCH, thread_id, ["king", "claude", "codex"], "council")
+        create_thread(project, thread_id, ["king", "claude", "codex"], "council")
 
         captured_cmds = []
 
@@ -969,8 +958,6 @@ class TestCouncilWorker:
                 [
                     "--base",
                     str(project),
-                    "--feature",
-                    BRANCH,
                     "--thread-id",
                     thread_id,
                     "--prompt",
@@ -993,7 +980,7 @@ class TestCouncilWorker:
         from kingdom.thread import create_thread
 
         thread_id = "council-sess"
-        create_thread(project, BRANCH, thread_id, ["king", "claude", "codex"], "council")
+        create_thread(project, thread_id, ["king", "claude", "codex"], "council")
 
         with patch("kingdom.council.base.subprocess.Popen") as mock_cls:
             mock_cls.side_effect = lambda *a, **kw: mock_popen(stdout='{"result": "ok", "session_id": "sess-123"}\n')
@@ -1001,8 +988,6 @@ class TestCouncilWorker:
                 [
                     "--base",
                     str(project),
-                    "--feature",
-                    BRANCH,
                     "--thread-id",
                     thread_id,
                     "--prompt",
@@ -1011,7 +996,7 @@ class TestCouncilWorker:
             )
 
         # Sessions should have been saved
-        state = get_agent_state(project, BRANCH, "claude")
+        state = get_agent_state(project, "claude")
         assert state.name == "claude"
 
 
@@ -1067,7 +1052,7 @@ class TestWritableMode:
         member.writable = True
         cmd = member.build_command("create a ticket")
         assert "--dangerously-bypass-approvals-and-sandbox" in " ".join(cmd)
-        assert "disk-full-read-access" not in " ".join(cmd)
+        assert "--sandbox" not in cmd
 
     def test_writable_member_uses_writable_preamble(self) -> None:
         """Writable member should use WRITABLE_PREAMBLE instead of COUNCIL_PREAMBLE."""

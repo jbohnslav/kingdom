@@ -4,7 +4,6 @@ Invoked as a subprocess by ``kd council ask`` (default async dispatch)::
 
     python -m kingdom.council.worker \\
         --base /path/to/project \\
-        --feature branch-name \\
         --thread-id council-abcd \\
         --prompt "the question" \\
         --timeout 120 \\
@@ -20,13 +19,11 @@ from pathlib import Path
 from rich.console import Console
 
 from kingdom.council import create_council
-from kingdom.thread import add_message
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Council async worker")
     parser.add_argument("--base", required=True, type=Path)
-    parser.add_argument("--feature", required=True)
     parser.add_argument("--thread-id", required=True)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--timeout", type=int, default=600)
@@ -37,41 +34,21 @@ def main(argv: list[str] | None = None) -> None:
 
     c = create_council(
         args.base,
-        args.feature,
         writable=args.writable,
         timeout=args.timeout,
         phase=args.phase,
     )
 
     if args.to_member:
-        from kingdom.thread import thread_dir
-
-        member = c.get_member(args.to_member)
-        if member is None:
-            Console(stderr=True).print(f"[red]Unknown member: {args.to_member}[/red]")
+        targets = set(args.to_member.split(","))
+        missing = targets - {m.name for m in c.members}
+        if missing:
+            Console(stderr=True).print(f"[red]Unknown member: {', '.join(sorted(missing))}[/red]")
             sys.exit(1)
+        c.members = [m for m in c.members if m.name in targets]
 
-        tdir = thread_dir(args.base, args.feature, args.thread_id)
-        tdir.mkdir(parents=True, exist_ok=True)
-        stream_path = tdir / f".stream-{member.name}.jsonl"
-
-        response = member.query(args.prompt, args.timeout, stream_path=stream_path)
-        add_message(
-            args.base,
-            args.feature,
-            args.thread_id,
-            from_=args.to_member,
-            to="king",
-            body=response.thread_body(),
-            **response.thread_metadata(),
-        )
-
-        if stream_path.exists():
-            stream_path.unlink()
-    else:
-        c.query_to_thread(args.prompt, args.base, args.feature, args.thread_id)
-
-    c.save_sessions(args.base, args.feature)
+    c.query_to_thread(args.prompt, args.base, args.thread_id)
+    c.save_sessions(args.base)
 
 
 if __name__ == "__main__":

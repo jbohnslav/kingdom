@@ -27,8 +27,8 @@ from kingdom.state import read_json, write_json
 from kingdom.thread import (
     add_message,
     format_thread_history,
-    get_thread,
     list_messages,
+    read_thread_meta,
     thread_dir,
 )
 
@@ -401,15 +401,15 @@ class ChatApp(App):
     def __init__(
         self,
         base: Path,
-        branch: str,
         thread_id: str,
         debug_streams: bool = False,
         writable: bool = False,
         ansi_color: bool = False,
+        directory: Path | None = None,
     ) -> None:
         super().__init__(ansi_color=ansi_color)
         self.base = base
-        self.branch = branch
+        self.tdir = directory if directory is not None else thread_dir(base, thread_id)
         self.thread_id = thread_id
         self.debug_streams = debug_streams
         self.writable = writable
@@ -433,7 +433,7 @@ class ChatApp(App):
     def compose(self) -> ComposeResult:
         # Load thread metadata for header
         try:
-            meta = get_thread(self.base, self.branch, self.thread_id)
+            meta = read_thread_meta(self.tdir)
             self.member_names = [m for m in meta.members if m != "king"]
         except FileNotFoundError:
             self.member_names = []
@@ -451,7 +451,7 @@ class ChatApp(App):
     def on_mount(self) -> None:
         """Initialize poller, council, and start polling."""
 
-        tdir = thread_dir(self.base, self.branch, self.thread_id)
+        tdir = self.tdir
 
         # Clean up stale stream files from previous sessions so the poller
         # doesn't replay them as ghost streams.
@@ -476,7 +476,7 @@ class ChatApp(App):
         )
 
         # Create Council for direct query dispatch.  Chat is stateless: no
-        # load_sessions, no base/branch on members (prevents PID writes to
+        # load_sessions, no base on members (prevents PID writes to
         # shared session files).  Context comes from thread history injection.
         self.council = Council.create(base=self.base)
         project_context = build_project_context(self.base)
@@ -609,7 +609,7 @@ class ChatApp(App):
     def load_history(self) -> None:
         """Load existing messages and render them in the message log."""
         try:
-            messages = list_messages(self.base, self.branch, self.thread_id)
+            messages = list_messages(self.tdir)
         except FileNotFoundError:
             return
 
@@ -765,7 +765,7 @@ class ChatApp(App):
         )
         queued = self.delivery_active
         self.delivery_queue.append(delivery)
-        write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+        write_pending_deliveries(self.tdir, self.delivery_queue)
 
         if queued:
             self.notify(f"Message queued ({len(self.delivery_queue)} waiting)")
@@ -800,23 +800,21 @@ class ChatApp(App):
                 self.generation += 1
                 await self.deliver_message(delivery, self.generation)
                 self.delivery_queue.popleft()
-                write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+                write_pending_deliveries(self.tdir, self.delivery_queue)
                 self.poll_updates()
         finally:
             self.delivery_active = False
 
     async def deliver_message(self, delivery: QueuedDelivery, generation: int) -> None:
         """Persist and dispatch one queued king message."""
-        prior_messages = list_messages(self.base, self.branch, self.thread_id)
+        prior_messages = list_messages(self.tdir)
         message = next((item for item in prior_messages if item.delivery_id == delivery.delivery_id), None)
         if message is None:
             log = self.query_one("#message-log", MessageLog)
             if not log.query(f"#king-{delivery.delivery_id}"):
                 self.render_king_message(delivery)
             message = add_message(
-                self.base,
-                self.branch,
-                self.thread_id,
+                self.tdir,
                 from_="king",
                 to=delivery.to,
                 body=delivery.body,
@@ -830,7 +828,7 @@ class ChatApp(App):
             is_first_exchange = not any(item.from_ != "king" for item in prior_messages)
             delivery = replace(delivery, first_exchange=is_first_exchange)
             self.delivery_queue[0] = delivery
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
 
         if delivery.chat_mode is None or delivery.auto_rounds is None:
             delivery = replace(
@@ -839,7 +837,7 @@ class ChatApp(App):
                 auto_rounds=self.auto_rounds if delivery.auto_rounds is None else delivery.auto_rounds,
             )
             self.delivery_queue[0] = delivery
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
 
         persisted_targets = Counter(
             item.from_ for item in prior_messages if item.delivery_id == delivery.delivery_id and item.from_ != "king"
@@ -851,7 +849,7 @@ class ChatApp(App):
                 completed_targets=(*delivery.completed_targets, *recovered_targets.elements()),
             )
             self.delivery_queue[0] = delivery
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
 
         self.active_delivery_id = delivery.delivery_id
         self.completed_delivery_targets = Counter(delivery.completed_targets)
@@ -873,7 +871,7 @@ class ChatApp(App):
         """Run the persisted delivery schedule, skipping completed occurrences."""
 
         targets = list(delivery.targets)
-        tdir = thread_dir(self.base, self.branch, self.thread_id)
+        tdir = self.tdir
         log = self.query_one("#message-log", MessageLog)
         for name in targets:
             if self.delivery_target_pending(name):
@@ -932,7 +930,7 @@ class ChatApp(App):
                 completed_targets=(*delivery.completed_targets, name),
             )
             self.completed_delivery_targets[name] += 1
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
             return
 
     async def run_query(self, member, stream_path: Path, generation: int | None = None) -> str | None:
@@ -947,7 +945,7 @@ class ChatApp(App):
         persisted = False
         try:
             timeout = self.council.timeout if self.council else 600
-            tdir = thread_dir(self.base, self.branch, self.thread_id)
+            tdir = self.tdir
             prompt_with_history = format_thread_history(tdir, member.name)
             response = await asyncio.to_thread(member.query, prompt_with_history, timeout, stream_path, max_retries=0)
 
@@ -971,9 +969,7 @@ class ChatApp(App):
             if self.interrupted:
                 metadata["status"] = "interrupted"
             add_message(
-                self.base,
-                self.branch,
-                self.thread_id,
+                self.tdir,
                 from_=member.name,
                 to="king",
                 body=body,
@@ -987,9 +983,7 @@ class ChatApp(App):
             logger.exception("Member query failed for %s", member.name)
             error_body = f"*Error: {exc}*"
             add_message(
-                self.base,
-                self.branch,
-                self.thread_id,
+                self.tdir,
                 from_=member.name,
                 to="king",
                 body=error_body,
@@ -1286,7 +1280,7 @@ class ChatApp(App):
         """Copy the last agent response to the system clipboard."""
         from .clipboard import ClipboardUnavailableError, copy_to_clipboard
 
-        messages = list_messages(self.base, self.branch, self.thread_id)
+        messages = list_messages(self.tdir)
         # Filter to non-king messages
         member_filter = arg.lower() if arg else None
         candidates = [m for m in messages if m.from_ != "king"]

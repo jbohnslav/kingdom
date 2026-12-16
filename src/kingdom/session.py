@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from kingdom.state import (
-    branch_root,
     locked_json_update,
     read_json,
     resolve_execution_context,
@@ -31,10 +30,8 @@ class AgentState:
     last_activity: str | None = None
 
 
-def session_path(base: Path, branch: str, agent_name: str) -> Path:
-    root = sessions_root(base, branch)
-    if not branch:
-        root = root / council_context_name()
+def session_path(base: Path, agent_name: str) -> Path:
+    root = sessions_root(base) / council_context_name()
     return root / f"{agent_name}.json"
 
 
@@ -63,19 +60,19 @@ def agent_state_to_dict(state: AgentState) -> dict[str, Any]:
     return {k: v for k, v in asdict(state).items() if v is not None}
 
 
-def get_agent_state(base: Path, branch: str, agent_name: str) -> AgentState:
+def get_agent_state(base: Path, agent_name: str) -> AgentState:
     """Read the current JSON agent state.
 
     Returns default idle state if no session file exists.
     """
-    json_path = session_path(base, branch, agent_name)
+    json_path = session_path(base, agent_name)
     if not json_path.exists():
         return AgentState(name=agent_name)
 
     return agent_state_from_dict(read_json(json_path), agent_name)
 
 
-def update_agent_state(base: Path, branch: str, agent_name: str, **fields: Any) -> AgentState:
+def update_agent_state(base: Path, agent_name: str, **fields: Any) -> AgentState:
     """Read-modify-write agent state under exclusive file lock.
 
     Concurrent callers won't interleave and lose updates.
@@ -85,7 +82,7 @@ def update_agent_state(base: Path, branch: str, agent_name: str, **fields: Any) 
         if not hasattr(dummy, key):
             raise ValueError(f"Unknown AgentState field: {key}")
 
-    json_path = session_path(base, branch, agent_name)
+    json_path = session_path(base, agent_name)
 
     def apply_fields(data: dict[str, Any]) -> dict[str, Any]:
         state = agent_state_from_dict(data, agent_name)
@@ -103,17 +100,15 @@ def council_context_name() -> str:
     return context.context_id if context else "default"
 
 
-def thread_pointer(base: Path, branch: str) -> Path:
+def thread_pointer(base: Path) -> Path:
     """Keep each Hand's Council conversation independent."""
 
-    if branch:
-        return branch_root(base, branch) / "state.json"
     return runtime_root(base) / f"council-{council_context_name()}.json"
 
 
-def get_current_thread(base: Path, branch: str) -> str | None:
+def get_current_thread(base: Path) -> str | None:
     """Look up the current Council conversation."""
-    state_path = thread_pointer(base, branch)
+    state_path = thread_pointer(base)
     try:
         data = read_json(state_path)
     except FileNotFoundError:
@@ -121,9 +116,9 @@ def get_current_thread(base: Path, branch: str) -> str | None:
     return data.get("current_thread")
 
 
-def set_current_thread(base: Path, branch: str, thread_id: str | None) -> None:
+def set_current_thread(base: Path, thread_id: str | None) -> None:
     """Remember the current thread for this Hand."""
-    state_path = thread_pointer(base, branch)
+    state_path = thread_pointer(base)
 
     def apply_thread(data: dict[str, Any]) -> dict[str, Any]:
         if thread_id is None:

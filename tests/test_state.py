@@ -230,7 +230,6 @@ class TestExecutionContext:
             tmp_path,
             context,
             "abcd",
-            feature="feature/context",
             location="branch:feature-context",
         )
 
@@ -242,7 +241,6 @@ class TestExecutionContext:
             "agent_type": None,
             "context_id": context.context_id,
             "cwd": str(tmp_path),
-            "feature": "feature-context",
             "host": "codex",
             "last_seen": "2026-08-02T15:30:00+00:00",
             "location": "branch:feature-context",
@@ -263,8 +261,8 @@ class TestExecutionContext:
 
         assert first is not None
         assert second is not None
-        record_execution_ticket_context(tmp_path, first, "aaaa", feature="feature/context")
-        record_execution_ticket_context(tmp_path, second, "bbbb", feature="feature/context")
+        record_execution_ticket_context(tmp_path, first, "aaaa")
+        record_execution_ticket_context(tmp_path, second, "bbbb")
 
         assert read_execution_ticket_context(tmp_path, first)["ticket_id"] == "aaaa"
         assert read_execution_ticket_context(tmp_path, second)["ticket_id"] == "bbbb"
@@ -281,7 +279,7 @@ class TestExecutionContext:
 
         def record() -> None:
             started.set()
-            record_execution_ticket_context(tmp_path, context, "new-ticket", feature="feature/context")
+            record_execution_ticket_context(tmp_path, context, "new-ticket")
             finished.set()
 
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -301,22 +299,20 @@ class TestExecutionContext:
             fresh_context = resolve_execution_context(host="codex", cwd=tmp_path, now=fresh_time)
         assert stale_context is not None
         assert fresh_context is not None
-        record_execution_ticket_context(tmp_path, stale_context, "shared", feature="feature/context")
+        record_execution_ticket_context(tmp_path, stale_context, "shared")
         stale_snapshot = list_execution_contexts(
             tmp_path,
-            feature="feature/context",
             stale_after=timedelta(hours=1),
             now=fresh_time,
         )
 
         def snapshot_then_refresh(*args, **kwargs):
-            record_execution_ticket_context(tmp_path, fresh_context, "shared", feature="feature/context")
+            record_execution_ticket_context(tmp_path, fresh_context, "shared")
             return stale_snapshot
 
         with patch("kingdom.state.list_execution_contexts", side_effect=snapshot_then_refresh):
             removed = prune_stale_execution_contexts(
                 tmp_path,
-                feature="feature/context",
                 stale_after=timedelta(hours=1),
                 now=fresh_time,
             )

@@ -269,7 +269,7 @@ class TestTicketCreateOptions:
 
 
 class TestTicketStatus:
-    def test_status_sets_arbitrary_value(self, cli_project: Path) -> None:
+    def test_status_sets_blocked(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
         create_ticket_in(branch_dir, "stat")
 
@@ -280,15 +280,16 @@ class TestTicketStatus:
         ticket = read_ticket(branch_dir / "stat.md")
         assert ticket.status == "blocked"
 
-    def test_status_round_trip(self, cli_project: Path) -> None:
+    def test_status_rejects_unknown_value(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
         create_ticket_in(branch_dir, "rt")
 
         runner.invoke(ticket_app, ["status", "rt", "in_review"])
         result = runner.invoke(ticket_app, ["status", "rt", "waiting"])
 
-        assert result.exit_code == 0, result.output
-        assert "in_review → waiting" in result.output
+        assert result.exit_code != 0
+        assert "waiting" in result.output and "closed" not in result.output
+        assert read_ticket(branch_dir / "rt.md").status == "in_review"
 
     def test_blocked_ticket_keeps_session_focus(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
@@ -710,7 +711,7 @@ class TestTicketLifecycleHistory:
         assert "closed (duplicate): Same work" in reopened.body
         assert "— reopened (previous: duplicate)" in reopened.body
 
-    def test_reopen_clears_stale_native_assignee(self, cli_project: Path) -> None:
+    def test_reopen_preserves_legacy_assignee(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"
         ticket = Ticket(
             id="reopen-owner",
@@ -727,7 +728,7 @@ class TestTicketLifecycleHistory:
         result = runner.invoke(ticket_app, ["reopen", "reopen-owner"])
 
         assert result.exit_code == 0, result.output
-        assert read_ticket(path).assignee is None
+        assert read_ticket(path).assignee == "codex:stale-owner"
 
     def test_close_and_reopen_reject_malformed_context_without_mutation(self, cli_project: Path) -> None:
         branch_dir = branch_root(cli_project, BRANCH) / "tickets"

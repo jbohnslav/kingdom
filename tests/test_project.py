@@ -248,22 +248,71 @@ def test_independent_council_threads_and_sessions(fresh: Path, monkeypatch: pyte
     create("Initialize")
     for hand in ["first", "second"]:
         monkeypatch.setenv("KD_CONTEXT", hand)
-        assert get_current_thread(fresh, "") is None
-        set_current_thread(fresh, "", hand)
-        update_agent_state(fresh, "", "claude", resume_id=hand)
+        assert get_current_thread(fresh) is None
+        set_current_thread(fresh, hand)
+        update_agent_state(fresh, "claude", resume_id=hand)
     monkeypatch.setenv("KD_CONTEXT", "first")
-    assert get_current_thread(fresh, "") == "first"
-    assert get_agent_state(fresh, "", "claude").resume_id == "first"
+    assert get_current_thread(fresh) == "first"
+    assert get_agent_state(fresh, "claude").resume_id == "first"
 
 
 def test_legacy_council_chat_uses_original_thread(fresh: Path) -> None:
     from kingdom.thread import create_thread
 
     create("Initialize")
-    create_thread(fresh, "previous", "council-1234", ["king", "claude"], "council")
+    create_thread(fresh, "council-1234", ["king", "claude"], "council")
+    original = fresh / ".kd/branches/previous/threads/council-1234"
+    original.parent.mkdir(parents=True)
+    (fresh / ".kd/threads/council-1234").rename(original)
     with patch("kingdom.tui.app.ChatApp") as chat:
         kd("council", "chat", "council-1234")
-        assert chat.call_args.kwargs["branch"] == "previous"
+        assert chat.call_args.kwargs["directory"] == original
         assert chat.call_args.kwargs["thread_id"] == "council-1234"
         chat.return_value.run.assert_called_once()
     assert "council-1234" in kd("council", "list", "--all")
+
+
+def test_status_groups_nested_work_and_survives_cycles(fresh: Path) -> None:
+    epic = create("Search", "--type", "epic")
+    task = create("Index", "--parent", epic)
+    leaf = create("Tokenize", "--parent", task)
+    kd("tk", "start", leaf)
+    data = json.loads(kd("status", "--json"))
+    assert [p["id"] for p in data["projects"]] == [epic]
+    assert data["contexts"][0]["epic"] == epic
+    assert "Tokenize" in kd("status") and "Search" in kd("status")
+    duplicate = fresh / f".kd/branches/legacy/tickets/{epic}.md"
+    duplicate.parent.mkdir(parents=True)
+    shutil.copyfile(fresh / f".kd/tickets/{epic}.md", duplicate)
+    data = json.loads(kd("status", "--json"))
+    assert data["contexts"][0]["epic"] is None
+    assert [p["id"] for p in data["projects"]] == [task]
+    assert data["projects"][0]["ambiguous_parent"]
+    kd("tk", "parent", task, leaf)
+    data = json.loads(kd("status", "--json"))
+    assert data["contexts"][0]["epic"] is None
+    assert [p["id"] for p in data["projects"]] == [leaf]
+
+
+@pytest.mark.parametrize("role", ["council", "council-writable"])
+def test_council_scratch_create_does_not_install_skills(
+    fresh: Path, monkeypatch: pytest.MonkeyPatch, role: str
+) -> None:
+    monkeypatch.setenv("KD_ROLE", role)
+    create("Scratch")
+    assert not (fresh / "home").exists()
+
+
+def test_create_preserves_existing_managed_skill(fresh: Path) -> None:
+    from kingdom.cli.helpers import install_skill_target
+
+    target = fresh / "home/.claude/skills/kingdom"
+    install_skill_target(target, {"SKILL.md": b"previous version"})
+    create("Example")
+    assert (target / "SKILL.md").read_bytes() == b"previous version"
+
+
+def test_assignment_commands_are_retired(fresh: Path) -> None:
+    tid = create("Example")
+    for cmd in ("assign", "unassign"):
+        assert "No such command" in CliRunner().invoke(app, ["tk", cmd, tid]).output

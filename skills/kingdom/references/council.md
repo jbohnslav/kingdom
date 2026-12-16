@@ -82,8 +82,9 @@ kd council reset
 
 ## Recovery
 
-- A query times out or a member errors: run `kd council retry`; do not create a
-  duplicate thread with the same question.
+- If a query times out or a member reports an error, run `kd council retry`.
+  A fresh Hand can use `kd council list` and `kd council retry <thread-id>`.
+  Only members addressed by the last question are eligible for retry.
 - To inspect an in-flight query: use `kd council show <thread-id>` or
   `kd council watch <thread-id>`.
 - Continue the same decision with `kd council ask --continue "..."`; create a new

@@ -13,6 +13,9 @@ If an ID appears more than once the CLI lists candidate paths and refuses
 to guess. Review the files and their references before resolving duplicates.
 
 Linked worktrees always use the main checkout for tickets and activity.
+Inside a Git repository, a nested `.kd/` directory no longer selects a
+separate project. In a bare repository with linked worktrees, the shared
+directory is under the bare repository.
 Kingdom leaves any separate copies alone. Check for work saved only in a
 linked copy before removing that worktree. Use `kd tk find <id>` to locate
 the file to edit. Tracked ticket changes appear in the main checkout and
@@ -31,6 +34,14 @@ and Peasant commands and separate design workflow are retired. Existing
 documents, sessions and worktrees are left alone. Old worker settings are
 ignored. Council chat, ask and review remain available. Use
 `kd council list --all` to find older conversations.
+
+`kd tk assign` and `kd tk unassign` are retired. Old assignee fields remain
+in Markdown. Use `kd tk start <id>` to record your focus and `kd status`
+to see which sessions are working on each ticket.
+
+Use `kd tk status` for `open`, `backlog`, `in_progress`, `in_review` or
+`blocked`. Use `kd tk close` and `kd tk reopen` for closure and reopening.
+Older custom statuses remain readable with `kd tk ls --all` and `kd tk show`.
 
 For rollback, keep a copy of your original `.kd/`. Older releases cannot
 discover new project-level tickets. Save those files separately before
