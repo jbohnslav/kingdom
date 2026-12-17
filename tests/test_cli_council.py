@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -659,6 +660,31 @@ def enter_async_patches(stack):
 
 
 class TestCouncilAskAsync:
+    def test_detached_worker_resumes_callers_tty_session(self, project: Path) -> None:
+        from kingdom.council.worker import main
+        from kingdom.session import get_agent_state, update_agent_state
+
+        with patch.dict(os.environ, {"KD_BASE": str(project)}, clear=True), patch("os.ttyname") as tty:
+            tty.return_value = "/dev/ttys001"
+            update_agent_state(project, "claude", resume_id="previous")
+            with patch("subprocess.Popen") as dispatch:
+                result = runner.invoke(council_app, ["ask", "--async", "--no-watch", "--to", "claude", "Hi"])
+            assert result.exit_code == 0, result.output
+
+            def query(council: Council, prompt: str, base: Path, thread_id: str) -> None:
+                assert council.members[0].session_id == "previous"
+                council.members[0].session_id = "updated"
+
+            # Run the dispatched worker with no terminal and no live model calls.
+            tty.side_effect = OSError
+            worker_env = dispatch.call_args.kwargs.get("env", os.environ.copy())
+            with patch.dict(os.environ, worker_env, clear=True), patch.object(Council, "query_to_thread", query):
+                main(dispatch.call_args.args[0][3:])
+
+            assert get_agent_state(project, "claude").resume_id is None
+            tty.side_effect = None
+            assert get_agent_state(project, "claude").resume_id == "updated"
+
     def test_no_watch_returns_immediately(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()

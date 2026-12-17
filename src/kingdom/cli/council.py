@@ -237,8 +237,14 @@ def council_ask(
         if writable:
             worker_cmd.append("--writable")
 
+        # The detached worker has no TTY and may outlive a per-call host hook.
+        worker_env = os.environ.copy()
+        if context := resolve_execution_context():
+            worker_env.update(KD_HOST=context.host, KD_CONTEXT=context.session_id)
+
         subprocess.Popen(
             worker_cmd,
+            env=worker_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
@@ -379,7 +385,6 @@ def council_review(
         ticket_title=match.ticket.title if match else "",
         ticket_body=match.ticket.body if match else "",
         ticket_path=str(match.path) if match else "",
-        include_worktree=True,
     )
 
     # Delegate to council_ask — new thread by default now

@@ -111,6 +111,7 @@ VALID_EFFORTS = {
     "claude_code": {"low", "medium", "high", "xhigh", "max"},
     "codex": {"low", "medium", "high", "xhigh", "max", "ultra"},
 }
+# Accept and ignore retired lord, peasant and design settings so 1.x configs still load.
 VALID_PROMPTS_KEYS = {"council", "design", "review", "peasant"}
 VALID_COUNCIL_KEYS = {
     "members",
