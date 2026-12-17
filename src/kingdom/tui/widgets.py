@@ -383,7 +383,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/unmute <member>", "re-include member in broadcast"),
     ("/writable", "toggle writable mode (allow/deny file edits)"),
     ("/writeable", "toggle writable mode (alias)"),
-    ("/status", "show branch tickets and concurrent agent contexts"),
+    ("/status", "show active projects and agent sessions"),
     ("/quit", "quit kd council chat"),
     ("/exit", "quit kd council chat"),
 ]

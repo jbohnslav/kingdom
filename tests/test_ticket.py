@@ -23,16 +23,13 @@ from kingdom.ticket import (
     filter_tickets,
     filter_tickets_by_deps,
     filter_tickets_by_status,
-    filter_worklog_lines,
     find_newly_unblocked,
     find_ticket,
     generate_ticket_id,
     insert_markdown_section_entry,
     insert_worklog_entry,
     list_tickets,
-    move_ticket,
     parse_ticket,
-    parse_worklog_author,
     read_ticket,
     serialize_ticket,
     write_ticket,
@@ -115,9 +112,9 @@ class TestGenerateTicketId:
     """Tests for generate_ticket_id function."""
 
     def test_format(self) -> None:
-        """Generated ID is a 4-char hex string."""
+        """Generated ID is a 7-char hex string."""
         ticket_id = generate_ticket_id()
-        assert len(ticket_id) == 4
+        assert len(ticket_id) == 7
         int(ticket_id, 16)  # Should not raise — valid hex
 
     def test_unique(self) -> None:
@@ -127,17 +124,13 @@ class TestGenerateTicketId:
         assert len(ids) >= 95  # Allow for rare collisions
 
     def test_collision_check(self, tmp_path: Path) -> None:
-        """ID generation checks for collisions when tickets_dir provided."""
-        tickets_dir = tmp_path / ".tickets"
-        tickets_dir.mkdir()
+        from unittest.mock import patch
 
-        # Create many existing tickets to increase collision chance
-        for i in range(10):
-            (tickets_dir / f"{i:04x}.md").write_text("---\nid: test\n---\n# Test")
-
-        # Should still generate a unique ID
-        ticket_id = generate_ticket_id(tickets_dir)
-        assert not (tickets_dir / f"{ticket_id}.md").exists()
+        archived = tmp_path / ".kd/archive/old/tickets/1234567.md"
+        archived.parent.mkdir(parents=True)
+        archived.touch()
+        with patch("kingdom.ticket.secrets.token_hex", side_effect=["1234567a", "00000012"]):
+            assert generate_ticket_id(tmp_path) == "0000001"
 
 
 class TestParseTicket:
@@ -842,7 +835,9 @@ class TestFindTicket:
 
     def create_test_structure(self, base: Path) -> None:
         """Create a test directory structure with tickets."""
-        from kingdom.state import ensure_base_layout, ensure_branch_layout
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(base)
         ensure_branch_layout(base, "feature-one")
@@ -957,96 +952,6 @@ class TestFindTicket:
         assert result is None
 
 
-class TestMoveTicket:
-    """Tests for move_ticket function."""
-
-    def test_move_to_new_directory(self, tmp_path: Path) -> None:
-        """move_ticket moves file to new directory."""
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        dest_dir = tmp_path / "dest"
-
-        ticket = Ticket(
-            id="test",
-            status="open",
-            created=datetime(2026, 2, 4, 16, 0, 0, tzinfo=UTC),
-            title="Test Ticket",
-        )
-        source_path = source_dir / "test.md"
-        write_ticket(ticket, source_path)
-
-        new_path = move_ticket(source_path, dest_dir)
-
-        assert new_path == dest_dir / "test.md"
-        assert new_path.exists()
-        assert not source_path.exists()
-
-        # Verify content preserved
-        moved_ticket = read_ticket(new_path)
-        assert moved_ticket.id == "test"
-        assert moved_ticket.title == "Test Ticket"
-
-    def test_move_creates_dest_directory(self, tmp_path: Path) -> None:
-        """move_ticket creates destination directory if needed."""
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        dest_dir = tmp_path / "nested" / "dest" / "dir"
-
-        ticket = Ticket(
-            id="test",
-            status="open",
-            created=datetime(2026, 2, 4, 16, 0, 0, tzinfo=UTC),
-            title="Test",
-        )
-        source_path = source_dir / "test.md"
-        write_ticket(ticket, source_path)
-
-        new_path = move_ticket(source_path, dest_dir)
-
-        assert new_path.exists()
-        assert dest_dir.exists()
-
-    @pytest.mark.parametrize("held_path", ["source", "destination"])
-    def test_move_waits_for_source_and_destination_locks(self, tmp_path: Path, held_path: str) -> None:
-        source_path = tmp_path / "source" / "test.md"
-        destination = tmp_path / "dest" / source_path.name
-        write_ticket(Ticket(id="test", status="open", title="Locked move"), source_path)
-        lock_target = source_path if held_path == "source" else destination
-        started = Event()
-        finished = Event()
-
-        def move() -> None:
-            started.set()
-            move_ticket(source_path, destination.parent)
-            finished.set()
-
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with flock(lock_target.parent / f".{lock_target.name}.lock"):
-                future = pool.submit(move)
-                assert started.wait(timeout=2)
-                assert not finished.wait(timeout=0.2)
-            future.result(timeout=2)
-
-        assert destination.exists()
-        assert not (source_path.parent / f".{source_path.name}.lock").exists()
-        assert (destination.parent / f".{destination.name}.lock").exists()
-
-    def test_stale_snapshot_cannot_resurrect_moved_ticket(self, tmp_path: Path) -> None:
-        source_path = tmp_path / "source" / "test.md"
-        destination_dir = tmp_path / "dest"
-        write_ticket(Ticket(id="test", status="open", title="Moved"), source_path)
-        stale_ticket = read_ticket(source_path)
-
-        destination = move_ticket(source_path, destination_dir)
-        stale_ticket.status = "closed"
-
-        with pytest.raises(FileNotFoundError, match="moved or deleted"):
-            write_ticket(stale_ticket, source_path)
-
-        assert not source_path.exists()
-        assert read_ticket(destination).status == "open"
-
-
 class TestDeleteTicket:
     def test_delete_waits_for_ticket_lock_and_leaves_it_in_place(self, tmp_path: Path) -> None:
         from kingdom.ticket import delete_ticket
@@ -1086,72 +991,15 @@ class TestDeleteTicket:
             write_ticket(stale_ticket, path)
         assert not path.exists()
 
-    def test_move_nonexistent_file(self, tmp_path: Path) -> None:
-        """move_ticket raises FileNotFoundError for nonexistent file."""
-        dest_dir = tmp_path / "dest"
-
-        with pytest.raises(FileNotFoundError):
-            move_ticket(tmp_path / "nonexistent.md", dest_dir)
-
-    def test_move_cross_filesystem_fallback(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """move_ticket falls back to copy+delete when rename raises OSError."""
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        dest_dir = tmp_path / "dest"
-
-        ticket = Ticket(
-            id="xfs",
-            status="open",
-            created=datetime(2026, 2, 4, 16, 0, 0, tzinfo=UTC),
-            title="Cross FS",
-        )
-        source_path = source_dir / "xfs.md"
-        write_ticket(ticket, source_path)
-
-        # Force Path.rename to raise OSError (simulating cross-filesystem)
-        def fake_rename(self, target):
-            raise OSError("Invalid cross-device link")
-
-        monkeypatch.setattr(Path, "rename", fake_rename)
-
-        new_path = move_ticket(source_path, dest_dir)
-
-        assert new_path == dest_dir / "xfs.md"
-        assert new_path.exists()
-        assert not source_path.exists()
-
-        moved_ticket = read_ticket(new_path)
-        assert moved_ticket.id == "xfs"
-
-    def test_move_destination_exists(self, tmp_path: Path) -> None:
-        """move_ticket raises FileExistsError when destination already has the file."""
-        source_dir = tmp_path / "source"
-        source_dir.mkdir()
-        dest_dir = tmp_path / "dest"
-        dest_dir.mkdir()
-
-        ticket = Ticket(
-            id="dup",
-            status="open",
-            created=datetime(2026, 2, 4, 16, 0, 0, tzinfo=UTC),
-            title="Duplicate",
-        )
-        source_path = source_dir / "dup.md"
-        write_ticket(ticket, source_path)
-        # Pre-create destination
-        dest_path = dest_dir / "dup.md"
-        dest_path.write_text("existing")
-
-        with pytest.raises(FileExistsError):
-            move_ticket(source_path, dest_dir)
-
 
 class TestFindNewlyUnblocked:
     """Tests for find_newly_unblocked function."""
 
     def setup_branch(self, base: Path) -> Path:
         """Set up branch structure and return tickets dir."""
-        from kingdom.state import ensure_base_layout, ensure_branch_layout
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(base)
         ensure_branch_layout(base, "test-branch")
@@ -1639,7 +1487,9 @@ class TestCollectTicketsByLocation:
     """Tests for collect_tickets_by_location."""
 
     def test_collects_from_branches_and_backlog(self, tmp_path: Path) -> None:
-        from kingdom.state import ensure_base_layout, ensure_branch_layout
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         ensure_branch_layout(tmp_path, "feat-one")
@@ -1711,7 +1561,9 @@ class TestFindTicketLocations:
 
     def test_same_id_in_branch_and_backlog_is_ambiguous(self, tmp_path: Path) -> None:
         """Even identical copies must be disambiguated before mutation."""
-        from kingdom.state import ensure_base_layout, ensure_branch_layout
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         ensure_branch_layout(tmp_path, "my-branch")
@@ -1729,7 +1581,9 @@ class TestFindTicketLocations:
 
     def test_ticket_match_location_field(self, tmp_path: Path) -> None:
         """TicketMatch exposes the location field."""
-        from kingdom.state import ensure_base_layout, ensure_branch_layout
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         ensure_branch_layout(tmp_path, "feat")
@@ -1758,13 +1612,14 @@ class TestFindTicketLocations:
 
     def test_current_branch_does_not_hide_other_matches(self, tmp_path: Path) -> None:
         """Checking out a branch must not silently choose between duplicate IDs."""
-        from kingdom.state import ensure_base_layout, ensure_branch_layout, set_current_run
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         # Use names that force alphabetical order to differ from current-branch order
         ensure_branch_layout(tmp_path, "aaa-other")
         ensure_branch_layout(tmp_path, "zzz-current")
-        set_current_run(tmp_path, "zzz-current")
 
         created = datetime(2026, 2, 4, 16, 0, 0, tzinfo=UTC)
         ticket = Ticket(id="same1", status="open", created=created, title="Same ticket")
@@ -1777,12 +1632,14 @@ class TestFindTicketLocations:
         assert {match.location for match in exc_info.value.matches} == {"branch:aaa-other", "branch:zzz-current"}
 
 
-class TestCollectAllTicketsDedup:
+class TestCollectAllTicketsCollisions:
     """collect_all_tickets should deduplicate by ticket ID."""
 
     def test_same_ticket_in_branch_and_backlog(self, tmp_path: Path) -> None:
         """Same ticket in branch + backlog returns only one copy (branch)."""
-        from kingdom.state import ensure_base_layout, ensure_branch_layout
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         ensure_branch_layout(tmp_path, "my-branch")
@@ -1795,15 +1652,16 @@ class TestCollectAllTicketsDedup:
 
         all_tickets = collect_all_tickets(tmp_path)
         ids = [t.id for t in all_tickets]
-        assert ids.count("dup2") == 1
+        assert ids.count("dup2") == 2
 
-    def test_status_collection_prefers_current_workspace_copy(self, tmp_path: Path) -> None:
-        from kingdom.state import ensure_base_layout, ensure_branch_layout, set_current_run
+    def test_status_collection_flags_ambiguous_references(self, tmp_path: Path) -> None:
+        from legacy import ensure_branch_layout
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
         other_dir = ensure_branch_layout(tmp_path, "aaa-other") / "tickets"
         current_dir = ensure_branch_layout(tmp_path, "zzz-current") / "tickets"
-        set_current_run(tmp_path, "zzz-current")
         created = datetime.now(UTC)
         write_ticket(
             Ticket(id="same", status="closed", title="Stale copy", created=created),
@@ -1816,7 +1674,7 @@ class TestCollectAllTicketsDedup:
 
         statuses = collect_ticket_statuses(tmp_path)
 
-        assert statuses["same"] == "open"
+        assert statuses["same"] == "ambiguous"
 
 
 class TestCoerceToStrListDedup:
@@ -1876,82 +1734,32 @@ class TestAppendWorklogEntryAuthor:
         assert "[peasant-ab12]" in path.read_text()
 
 
-class TestParseWorklogAuthor:
-    """Tests for parse_worklog_author."""
-
-    def test_tagged_entry(self) -> None:
-        assert parse_worklog_author("- [14:32] [lord-4d4a] — started peasant") == "lord-4d4a"
-
-    def test_tagged_entry_with_date(self) -> None:
-        assert parse_worklog_author("- [2026-03-07 14:32] [peasant-ab12] — iteration 1") == "peasant-ab12"
-
-    def test_legacy_entry_no_author(self) -> None:
-        assert parse_worklog_author("- [14:32] — old entry") == "unknown"
-
-    def test_legacy_entry_with_date(self) -> None:
-        assert parse_worklog_author("- [2026-03-07 14:32] — old entry") == "unknown"
-
-    def test_continuation_line(self) -> None:
-        assert parse_worklog_author("  some continuation text") == "unknown"
-
-    def test_king_author(self) -> None:
-        assert parse_worklog_author("- [14:32] [king] — decision made") == "king"
+@pytest.mark.parametrize("new_status", ["in_progress", "closed"])
+def test_stale_legacy_backlog_edit_preserves_status(tmp_path: Path, new_status: str) -> None:
+    path = tmp_path / ".kd/backlog/tickets/abcd.md"
+    write_ticket(Ticket(id="abcd", title="Old idea", status="open"), path)
+    stale = read_ticket(path)
+    assert stale.status == "backlog"
+    current = read_ticket(path)
+    current.status = new_status
+    if new_status == "closed":
+        current.resolution = "completed"
+    write_ticket(current, path)
+    stale.links.append("abcd123")
+    write_ticket(stale, path)
+    merged = read_ticket(path)
+    assert merged.status == new_status and merged.resolution == current.resolution
+    assert merged.links == ["abcd123"]
 
 
-class TestFilterWorklogLines:
-    """Tests for filter_worklog_lines."""
-
-    def test_show_all_returns_everything(self) -> None:
-        lines = [
-            "- [14:32] [lord-4d4a] — lord entry",
-            "- [14:33] [peasant-ab12] — peasant entry",
-            "- [14:34] — legacy entry",
-        ]
-        assert filter_worklog_lines(lines, show_all=True) == lines
-
-    def test_default_keeps_lord_and_unknown(self) -> None:
-        lines = [
-            "- [14:32] [lord-4d4a] — lord entry",
-            "- [14:33] [peasant-ab12] — peasant entry",
-            "- [14:34] — legacy entry",
-            "- [14:35] [king] — king entry",
-        ]
-        result = filter_worklog_lines(lines)
-        assert len(result) == 2
-        assert "lord entry" in result[0]
-        assert "legacy entry" in result[1]
-
-    def test_continuation_lines_follow_parent(self) -> None:
-        lines = [
-            "- [14:32] [lord-4d4a] — lord entry",
-            "  continuation of lord entry",
-            "- [14:33] [peasant-ab12] — peasant entry",
-            "  continuation of peasant entry",
-            "- [14:34] — legacy entry",
-        ]
-        result = filter_worklog_lines(lines)
-        assert len(result) == 3
-        assert "lord entry" in result[0]
-        assert "continuation of lord entry" in result[1]
-        assert "legacy entry" in result[2]
-
-    def test_empty_input(self) -> None:
-        assert filter_worklog_lines([]) == []
-
-    def test_all_legacy_entries_included(self) -> None:
-        lines = [
-            "- [14:32] — first legacy",
-            "- [14:33] — second legacy",
-        ]
-        assert filter_worklog_lines(lines) == lines
-
-    def test_lord_prefix_requires_hyphen(self) -> None:
-        """Authors like 'lordship' should not match the lord- filter."""
-        lines = [
-            "- [14:32] [lord-4d4a] — lord entry",
-            "- [14:33] [lordship] — should be excluded",
-            "- [14:34] [lord] — also excluded (no hyphen)",
-        ]
-        result = filter_worklog_lines(lines)
-        assert len(result) == 1
-        assert "lord entry" in result[0]
+def test_legacy_pull_survives_concurrent_link(tmp_path: Path) -> None:
+    path = tmp_path / ".kd/backlog/tickets/abcd.md"
+    write_ticket(Ticket(id="abcd", title="Old idea", status="open"), path)
+    pull = read_ticket(path)
+    other = read_ticket(path)
+    other.links.append("other")
+    write_ticket(other, path)
+    pull.status = "open"
+    write_ticket(pull, path)
+    assert read_ticket(path).status == "open"
+    assert read_ticket(path).links == ["other"]

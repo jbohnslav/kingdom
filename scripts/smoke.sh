@@ -6,7 +6,13 @@ smoke_root=$(mktemp -d "${TMPDIR:-/tmp}/kingdom-smoke.XXXXXX")
 smoke_uv_cache=${UV_CACHE_DIR:-$(uv cache dir)}
 trap 'rm -rf "$smoke_root"' EXIT
 
-uv sync --project "$repo_root" >/dev/null
+# Pass a built wheel to exercise fresh dependency resolution outside uv.lock.
+if [[ $# -gt 0 ]]; then
+  wheel=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+  command_args=(uv run --no-project --with "$wheel" kd)
+else
+  command_args=(uv run --project "$repo_root" kd)
+fi
 
 cd "$smoke_root"
 git init -q -b smoke
@@ -21,14 +27,13 @@ kd=(
   KD_SKILL_HOME="$smoke_root/agent-home"
   KD_CONTEXT="kingdom-smoke"
   UV_CACHE_DIR="$smoke_uv_cache"
-  uv run --project "$repo_root" kd
+  "${command_args[@]}"
 )
 
 "${kd[@]}" --help >/dev/null
-"${kd[@]}" start smoke
 
 epic_output=$("${kd[@]}" tk create --type epic "Smoke ticket workflow")
-epic_id=${epic_output#Created }
+epic_id=${epic_output##*Created }
 epic_id=${epic_id%%:*}
 epic_id=${epic_id%% *}
 "${kd[@]}" tk find "$epic_id" >/dev/null
@@ -38,6 +43,8 @@ direct_id=${direct_output#Created }
 direct_id=${direct_id%%:*}
 direct_id=${direct_id%% *}
 "${kd[@]}" tk start "$direct_id"
+test "$("${kd[@]}" tk current --id)" = "$direct_id"
+"${kd[@]}" status
 "${kd[@]}" tk log "$direct_id" "Smoke verification completed"
 "${kd[@]}" tk close "$direct_id"
 
@@ -57,11 +64,9 @@ if [[ "$hierarchy_output" != *"$direct_id"* ]]; then
 fi
 printf '%s\n' "$hierarchy_output"
 "${kd[@]}" status
-if "${kd[@]}" status --check >/dev/null 2>&1; then
-  printf 'Readiness check unexpectedly passed with open epic %s\n' "$epic_id" >&2
-  exit 1
-fi
 "${kd[@]}" tk close "$epic_id"
-"${kd[@]}" status --check
+"${kd[@]}" status --json
+test -f ".kd/tickets/$epic_id.md"
+git check-ignore -q ".kd/tickets/$epic_id.md"
 
 printf 'Smoke workflow passed in %s\n' "$smoke_root"

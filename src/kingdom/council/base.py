@@ -80,7 +80,6 @@ class CouncilMember:
     writable: bool = False  # when True, skip permission restrictions
     process: subprocess.Popen | None = None  # live Popen handle during query
     base: Path | None = None  # project root, for PID tracking in AgentState
-    branch: str | None = None  # branch name, for PID tracking in AgentState
 
     @property
     def name(self) -> str:
@@ -229,10 +228,10 @@ class CouncilMember:
             self.process = process
 
             # Write PID to AgentState for external monitoring
-            if self.base and self.branch:
+            if self.base:
                 from kingdom.session import update_agent_state
 
-                update_agent_state(self.base, self.branch, self.name, pid=process.pid)
+                update_agent_state(self.base, self.name, pid=process.pid)
 
             out_thread = threading.Thread(target=read_stdout, args=(process.stdout,), daemon=True)
             err_thread = threading.Thread(target=read_stderr, args=(process.stderr,), daemon=True)

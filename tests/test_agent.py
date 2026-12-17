@@ -405,7 +405,7 @@ class TestBuildCommandSkipPermissions:
     def test_codex_skip_permissions_false(self) -> None:
         cmd = build_command(make_config("codex"), "hello world", skip_permissions=False)
         assert "--dangerously-bypass-approvals-and-sandbox" not in cmd
-        assert "disk-full-read-access" in " ".join(cmd)
+        assert cmd[1:3] == ["--sandbox", "read-only"]
 
     def test_codex_skip_permissions_false_disables_external_tools(self) -> None:
         cmd = build_command(make_config("codex"), "hello world", skip_permissions=False)

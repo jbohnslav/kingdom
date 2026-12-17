@@ -12,12 +12,9 @@ from typer.testing import CliRunner
 
 from kingdom.cli.council import council_app
 from kingdom.session import get_current_thread, set_current_thread
-from kingdom.state import ensure_branch_layout
-from kingdom.thread import create_thread
+from kingdom.thread import create_thread, thread_dir
 
 runner = CliRunner()
-
-BRANCH = "feature/test-chat"
 
 
 class TestChatCommand:
@@ -29,7 +26,6 @@ class TestChatCommand:
     def test_nonexistent_thread(self, project: Path) -> None:
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
         ):
             result = runner.invoke(council_app, ["chat", "nonexistent"])
         assert result.exit_code == 1
@@ -39,7 +35,6 @@ class TestChatCommand:
         """Bare `chat` always creates a new thread and launches the TUI."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -47,50 +42,47 @@ class TestChatCommand:
         mock_run.assert_called_once()
 
         # Verify a current thread was set
-        current = get_current_thread(project, BRANCH)
+        current = get_current_thread(project)
         assert current is not None
         assert current.startswith("council-")
 
     def test_no_args_ignores_existing_threads(self, project: Path) -> None:
         """Bare `chat` creates a new thread even when others exist."""
-        create_thread(project, BRANCH, "council-abc1", ["king", "claude"], "council")
-        create_thread(project, BRANCH, "council-abc2", ["king", "codex"], "council")
+        create_thread(project, "council-abc1", ["king", "claude"], "council")
+        create_thread(project, "council-abc2", ["king", "codex"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
         assert result.exit_code == 0
         mock_run.assert_called_once()
 
-        current = get_current_thread(project, BRANCH)
+        current = get_current_thread(project)
         assert current is not None
         assert current not in ("council-abc1", "council-abc2")
 
     def test_explicit_thread_id_resumes(self, project: Path) -> None:
         """Passing a thread ID opens that specific thread."""
-        create_thread(project, BRANCH, "council-abc1", ["king", "claude"], "council")
+        create_thread(project, "council-abc1", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat", "council-abc1"])
         assert result.exit_code == 0
         mock_run.assert_called_once()
 
-        current = get_current_thread(project, BRANCH)
+        current = get_current_thread(project)
         assert current == "council-abc1"
 
     def test_explicit_thread_id_launches(self, project: Path) -> None:
-        create_thread(project, BRANCH, "council-test", ["king", "claude"], "council")
+        create_thread(project, "council-test", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat", "council-test"])
@@ -98,18 +90,17 @@ class TestChatCommand:
         mock_run.assert_called_once()
 
     def test_debug_flag_passed_to_app(self, project: Path) -> None:
-        create_thread(project, BRANCH, "council-debug", ["king", "claude"], "council")
+        create_thread(project, "council-debug", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp") as mock_chat_app,
         ):
             result = runner.invoke(council_app, ["chat", "council-debug", "--debug"])
         assert result.exit_code == 0
         mock_chat_app.assert_called_once_with(
             base=project,
-            branch=BRANCH,
+            directory=thread_dir(project, "council-debug"),
             thread_id="council-debug",
             debug_streams=True,
             writable=False,
@@ -119,42 +110,39 @@ class TestChatCommand:
 
     def test_bare_chat_ignores_current_thread(self, project: Path) -> None:
         """Bare `chat` creates a new thread even when current_thread is set."""
-        create_thread(project, BRANCH, "council-resume", ["king", "claude"], "council")
-        set_current_thread(project, BRANCH, "council-resume")
+        create_thread(project, "council-resume", ["king", "claude"], "council")
+        set_current_thread(project, "council-resume")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
         assert result.exit_code == 0
         mock_run.assert_called_once()
 
-        current = get_current_thread(project, BRANCH)
+        current = get_current_thread(project)
         assert current is not None
         assert current != "council-resume"
 
     def test_explicit_thread_sets_current(self, project: Path) -> None:
         """Explicit thread-id should become the current_thread."""
-        create_thread(project, BRANCH, "council-xyz1", ["king", "claude"], "council")
+        create_thread(project, "council-xyz1", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
         ):
             result = runner.invoke(council_app, ["chat", "council-xyz1"])
         assert result.exit_code == 0
-        assert get_current_thread(project, BRANCH) == "council-xyz1"
+        assert get_current_thread(project) == "council-xyz1"
 
     def test_prefix_match(self, project: Path) -> None:
         """Partial thread-id should resolve via prefix matching."""
-        create_thread(project, BRANCH, "council-abcd", ["king", "claude"], "council")
+        create_thread(project, "council-abcd", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat", "council-ab"])
@@ -163,12 +151,11 @@ class TestChatCommand:
 
     def test_ambiguous_prefix(self, project: Path) -> None:
         """Ambiguous prefix should error with suggestions."""
-        create_thread(project, BRANCH, "council-aa11", ["king", "claude"], "council")
-        create_thread(project, BRANCH, "council-aa22", ["king", "claude"], "council")
+        create_thread(project, "council-aa11", ["king", "claude"], "council")
+        create_thread(project, "council-aa22", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
         ):
             result = runner.invoke(council_app, ["chat", "council-aa"])
         assert result.exit_code == 1
@@ -177,11 +164,10 @@ class TestChatCommand:
 
     def test_not_found_shows_available(self, project: Path) -> None:
         """Thread not found should show available threads."""
-        create_thread(project, BRANCH, "council-exist", ["king", "claude"], "council")
+        create_thread(project, "council-exist", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
         ):
             result = runner.invoke(council_app, ["chat", "council-nope"])
         assert result.exit_code == 1
@@ -192,22 +178,22 @@ class TestChatApp:
     def test_app_stores_params(self) -> None:
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         assert app_instance.base == Path("/tmp")
-        assert app_instance.branch == "main"
+        assert app_instance.tdir == Path("/tmp/.kd/threads/council-abc")
         assert app_instance.thread_id == "council-abc"
 
     def test_app_no_auto_scroll_attr(self) -> None:
         """auto_scroll stub removed — anchor()/scroll_if_following handles scroll follow."""
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         assert not hasattr(app_instance, "auto_scroll")
 
     def test_app_has_poller_none_before_mount(self) -> None:
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         assert app_instance.poller is None
 
 
@@ -332,8 +318,8 @@ class TestMessageLogScroll:
         from kingdom.tui.app import ChatApp, MessageLog, StatusBar
 
         tid = "council-scroll1"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         # Create mock log with is_following property and mock status bar
@@ -398,7 +384,7 @@ class TestInputArea:
     def test_submit_event_triggers_send_message(self) -> None:
         from kingdom.tui.app import ChatApp, InputArea
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         calls: list[str] = []
         app_instance.send_message = lambda: calls.append("sent")
 
@@ -536,8 +522,8 @@ class TestParseTargets:
     def test_no_mentions_broadcasts(self, project: Path) -> None:
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, "council-tgt", ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id="council-tgt")
+        create_thread(project, "council-tgt", ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id="council-tgt")
         list(app_instance.compose())  # trigger member loading
         targets = app_instance.parse_targets("What do you think?")
         assert targets == ["claude", "codex"]
@@ -545,8 +531,8 @@ class TestParseTargets:
     def test_at_member_targets_one(self, project: Path) -> None:
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, "council-tgt2", ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id="council-tgt2")
+        create_thread(project, "council-tgt2", ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id="council-tgt2")
         list(app_instance.compose())
         targets = app_instance.parse_targets("@claude What do you think?")
         assert targets == ["claude"]
@@ -554,8 +540,8 @@ class TestParseTargets:
     def test_at_all_broadcasts(self, project: Path) -> None:
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, "council-tgt3", ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id="council-tgt3")
+        create_thread(project, "council-tgt3", ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id="council-tgt3")
         list(app_instance.compose())
         targets = app_instance.parse_targets("@all What do you think?")
         assert targets == ["claude", "codex"]
@@ -563,8 +549,8 @@ class TestParseTargets:
     def test_multiple_mentions(self, project: Path) -> None:
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, "council-tgt4", ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id="council-tgt4")
+        create_thread(project, "council-tgt4", ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id="council-tgt4")
         list(app_instance.compose())
         targets = app_instance.parse_targets("@claude @codex What do you think?")
         assert targets == ["claude", "codex"]
@@ -572,8 +558,8 @@ class TestParseTargets:
     def test_unknown_mention_fallback_to_broadcast(self, project: Path) -> None:
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, "council-tgt5", ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id="council-tgt5")
+        create_thread(project, "council-tgt5", ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id="council-tgt5")
         list(app_instance.compose())
         targets = app_instance.parse_targets("@unknown What do you think?")
         assert targets == ["claude"]  # falls back to all members
@@ -586,8 +572,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd1"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         app_instance.muted.add("codex")
@@ -599,8 +585,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd2"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         app_instance.muted.add("codex")
@@ -611,8 +597,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd3"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         app_instance.muted.add("codex")
@@ -625,8 +611,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd4"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -639,8 +625,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd5"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -654,8 +640,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd6"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -669,8 +655,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd7"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         exited = []
@@ -682,8 +668,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd8"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         exited = []
@@ -697,8 +683,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd-writeable"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -713,8 +699,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd9"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -730,8 +716,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd-suggest"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -746,8 +732,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd10"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -762,8 +748,8 @@ class TestSlashCommands:
         from kingdom.tui.app import ChatApp
 
         tid = "council-cmd11"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -787,21 +773,21 @@ class TestChatAppHistory:
         from kingdom.tui.poll import ThreadPoller
 
         tid = "council-hist"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
         from kingdom.thread import add_message, thread_dir
 
-        add_message(project, BRANCH, tid, from_="king", to="all", body="Question?")
-        add_message(project, BRANCH, tid, from_="claude", to="king", body="Answer.")
+        add_message(thread_dir(project, tid), from_="king", to="all", body="Question?")
+        add_message(thread_dir(project, tid), from_="claude", to="king", body="Answer.")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         # Simulate mount: create poller and load history
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.poller = ThreadPoller(thread_dir=tdir)
         # Can't call load_history without mounted widgets, so test poller sync directly
         from kingdom.thread import list_messages
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 2
         assert messages[-1].sequence == 2
 
@@ -809,8 +795,8 @@ class TestChatAppHistory:
         from kingdom.thread import list_messages
 
         tid = "council-empty"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        messages = list_messages(project, BRANCH, tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 0
 
 
@@ -823,13 +809,15 @@ class TestPhase1SmokeTest:
         from kingdom.tui.poll import NewMessage, ThreadPoller
 
         tid = "council-smoke"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        tdir = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        tdir = project / ".kd" / "threads" / tid
 
         # Simulate king message + member responses
-        add_msg(project, BRANCH, tid, from_="king", to="all", body="What do you think?")
-        add_msg(project, BRANCH, tid, from_="claude", to="king", body="I think we should...")
-        add_msg(project, BRANCH, tid, from_="codex", to="king", body="*Error: Timeout after 600s*", status="timeout")
+        add_msg(thread_dir(project, tid), from_="king", to="all", body="What do you think?")
+        add_msg(thread_dir(project, tid), from_="claude", to="king", body="I think we should...")
+        add_msg(
+            thread_dir(project, tid), from_="codex", to="king", body="*Error: Timeout after 600s*", status="timeout"
+        )
 
         poller = ThreadPoller(thread_dir=tdir, member_backends={"claude": "claude_code", "codex": "codex"})
         events = poller.poll()
@@ -848,8 +836,8 @@ class TestPhase1SmokeTest:
         from kingdom.tui.app import ChatApp
 
         tid = "council-compose"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         widgets = list(app_instance.compose())
 
         assert len(widgets) == 5  # header, message log, status bar, command hints, input area
@@ -860,8 +848,8 @@ class TestPhase1SmokeTest:
         from kingdom.tui.app import ChatApp
 
         tid = "council-targets"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         # Plain text → all members
@@ -877,7 +865,6 @@ class TestPhase1SmokeTest:
         """kd council chat --new creates thread and would launch TUI."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -886,12 +873,11 @@ class TestPhase1SmokeTest:
 
     def test_bare_chat_creates_new_thread_with_existing(self, project: Path) -> None:
         """Bare `chat` creates a new thread even when other threads exist."""
-        create_thread(project, BRANCH, "council-old1", ["king", "claude"], "council")
-        create_thread(project, BRANCH, "council-old2", ["king", "claude"], "council")
+        create_thread(project, "council-old1", ["king", "claude"], "council")
+        create_thread(project, "council-old2", ["king", "claude"], "council")
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run") as mock_run,
         ):
             result = runner.invoke(council_app, ["chat"])
@@ -899,7 +885,7 @@ class TestPhase1SmokeTest:
         assert result.exit_code == 0
         mock_run.assert_called_once()
 
-        current = get_current_thread(project, BRANCH)
+        current = get_current_thread(project)
         assert current is not None
         assert current not in ("council-old1", "council-old2")
 
@@ -907,7 +893,6 @@ class TestPhase1SmokeTest:
         """--color auto enables ansi_color when tmux -CC is detected."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
             patch("kingdom.tui.terminal.in_tmux_control_mode", return_value=True),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
@@ -921,7 +906,6 @@ class TestPhase1SmokeTest:
         """--color auto (default) uses normal colors when not in tmux -CC."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
             patch("kingdom.tui.terminal.in_tmux_control_mode", return_value=False),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
@@ -934,7 +918,6 @@ class TestPhase1SmokeTest:
         """--color ansi forces ansi_color regardless of environment."""
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run"),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
         ):
@@ -952,7 +935,6 @@ class TestPhase1SmokeTest:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run", side_effect=check_no_color),
             patch("kingdom.tui.app.ChatApp.__init__", return_value=None) as mock_init,
         ):
@@ -980,7 +962,6 @@ class TestPhase1SmokeTest:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run", side_effect=run_side_effect),
             patch("kingdom.tui.terminal.in_tmux_control_mode", return_value=False),
         ):
@@ -997,7 +978,6 @@ class TestPhase1SmokeTest:
 
         with (
             patch("kingdom.cli.Path.cwd", return_value=project),
-            patch("kingdom.cli.council.resolve_current_run", return_value=BRANCH),
             patch("kingdom.tui.app.ChatApp.run", side_effect=crash),
         ):
             result = runner.invoke(council_app, ["chat", "--color", "truecolor"])
@@ -1017,9 +997,9 @@ class TestRunQuery:
         from kingdom.tui.app import ChatApp
 
         tid = "council-rq1"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.active_delivery_id = "delivery-rq1"
 
@@ -1041,11 +1021,11 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         # Response must be persisted as a thread message
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 1
         assert messages[0].from_ == "claude"
         assert messages[0].body == "I think yes."
@@ -1062,12 +1042,12 @@ class TestRunQuery:
         from kingdom.tui.app import ChatApp
 
         tid = "council-rq2"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
-        tdir = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid
+        tdir = project / ".kd" / "threads" / tid
         stream_path = tdir / ".stream-claude.jsonl"
         stream_path.write_text('{"type":"test"}\n', encoding="utf-8")
 
@@ -1091,12 +1071,12 @@ class TestRunQuery:
         from kingdom.tui.app import ChatApp
 
         tid = "council-rq-debug"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid, debug_streams=True)
+        app_instance = ChatApp(base=project, thread_id=tid, debug_streams=True)
         list(app_instance.compose())
 
-        tdir = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid
+        tdir = project / ".kd" / "threads" / tid
         stream_path = tdir / ".stream-claude.jsonl"
         stream_content = '{"type":"response.output_text.delta","delta":"hello"}\n'
         stream_path.write_text(stream_content, encoding="utf-8")
@@ -1126,9 +1106,9 @@ class TestRunQuery:
         from kingdom.tui.app import ChatApp
 
         tid = "council-rq3"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         fake_response = AgentResponse(name="claude", text="", error="Timeout after 600s")
@@ -1139,10 +1119,10 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 1
         assert messages[0].body == "*Error: Timeout after 600s*"
 
@@ -1155,9 +1135,9 @@ class TestRunQuery:
         from kingdom.tui.app import ChatApp
 
         tid = "council-rq4"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         fake_response = AgentResponse(name="claude", text="Partial answer before timeout", error="Timeout after 600s")
@@ -1168,10 +1148,10 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 1
         # thread_body() returns text when both text and error are present
         assert messages[0].body == "Partial answer before timeout"
@@ -1185,9 +1165,9 @@ class TestRunQuery:
         from kingdom.tui.app import ChatApp
 
         tid = "council-rq-int"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.interrupted = True  # Simulate interrupt
 
@@ -1200,10 +1180,10 @@ class TestRunQuery:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 1
         # Body should contain the partial text AND an interrupted marker
         assert "Partial answer before interrupt" in messages[0].body
@@ -1219,12 +1199,12 @@ class TestRunQuery:
         from kingdom.tui.app import ChatApp
 
         tid = "council-rq5"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
 
-        add_message(project, BRANCH, tid, from_="king", to="all", body="What changed?")
-        add_message(project, BRANCH, tid, from_="codex", to="king", body="I updated the parser.")
+        add_message(thread_dir(project, tid), from_="king", to="all", body="What changed?")
+        add_message(thread_dir(project, tid), from_="codex", to="king", body="I updated the parser.")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         captured_prompt: dict[str, str] = {}
@@ -1237,7 +1217,7 @@ class TestRunQuery:
                 captured_prompt["value"] = prompt
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
         prompt = captured_prompt["value"]
@@ -1256,9 +1236,9 @@ class TestChatAppSessionIsolation:
         from kingdom.tui.app import ChatApp
 
         tid = "council-iso"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         # Simulate what on_mount does (without real Textual app)
@@ -1275,9 +1255,9 @@ class TestChatAppSessionIsolation:
         from kingdom.tui.app import CHAT_PREAMBLE, ChatApp
 
         tid = "council-preamble"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         # Simulate the council setup from on_mount (without real Textual mount)
@@ -1299,14 +1279,14 @@ class TestEscapeInterrupt:
     def test_app_has_interrupted_flag(self) -> None:
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         assert app_instance.interrupted is False
 
     def test_interrupt_with_no_council_exits(self) -> None:
         """Escape with no council initialized should exit."""
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         assert app_instance.council is None
 
         exited = []
@@ -1320,8 +1300,8 @@ class TestEscapeInterrupt:
         from kingdom.tui.app import ChatApp
 
         tid = "council-int1"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.council = Council.create(base=project)
 
@@ -1343,8 +1323,8 @@ class TestEscapeInterrupt:
         from kingdom.tui.app import ChatApp
 
         tid = "council-int2"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.council = Council.create(base=project)
 
@@ -1379,8 +1359,8 @@ class TestEscapeInterrupt:
         from kingdom.tui.app import ChatApp
 
         tid = "council-int-dup"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.council = Council.create(base=project)
 
@@ -1427,8 +1407,8 @@ class TestEscapeInterrupt:
         from kingdom.tui.app import ChatApp
 
         tid = "council-int3"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.council = Council.create(base=project)
         app_instance.interrupted = True
@@ -1442,7 +1422,7 @@ class TestEscapeInterrupt:
         """Sending a new message should reset the interrupted flag."""
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         app_instance.interrupted = True
         # send_message needs a TextArea; test the flag reset logic directly
         assert app_instance.interrupted is True
@@ -1456,8 +1436,8 @@ class TestEscapeInterrupt:
         from kingdom.tui.app import ChatApp
 
         tid = "council-int4"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.interrupted = True
 
@@ -1469,10 +1449,10 @@ class TestEscapeInterrupt:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 1
         assert messages[0].body == "*Interrupted*"
 
@@ -1485,8 +1465,8 @@ class TestEscapeInterrupt:
         from kingdom.tui.app import ChatApp
 
         tid = "council-int5"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.interrupted = True
 
@@ -1498,10 +1478,10 @@ class TestEscapeInterrupt:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return fake_response
 
-        stream_path = project / ".kd" / "branches" / "feature-test-chat" / "threads" / tid / ".stream-claude.jsonl"
+        stream_path = project / ".kd" / "threads" / tid / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path))
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 1
         assert "Partial answer before kill" in messages[0].body
         assert "*[Interrupted" in messages[0].body
@@ -1513,8 +1493,8 @@ class TestChatAppLayout:
     def test_member_names_loaded(self, project: Path) -> None:
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, "council-layout", ["king", "claude", "codex"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id="council-layout")
+        create_thread(project, "council-layout", ["king", "claude", "codex"], "council")
+        app_instance = ChatApp(base=project, thread_id="council-layout")
         # Compose triggers member loading
         widgets = list(app_instance.compose())
         assert app_instance.member_names == ["claude", "codex"]
@@ -1525,8 +1505,8 @@ class TestChatAppLayout:
 
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, "council-hdr", ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id="council-hdr")
+        create_thread(project, "council-hdr", ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id="council-hdr")
         widgets = list(app_instance.compose())
         header = widgets[0]
         assert isinstance(header, Static)
@@ -1547,7 +1527,7 @@ class TestAutoTurns:
                 self.call_count = 0
                 self.process = None
                 self.base = None
-                self.branch = None
+
                 self.preamble = ""
                 self.session_id = None
 
@@ -1570,19 +1550,19 @@ class TestAutoTurns:
         from kingdom.thread import add_message
         from kingdom.tui.app import ChatApp
 
-        create_thread(project, BRANCH, tid, ["king", *member_names], "council")
+        create_thread(project, tid, ["king", *member_names], "council")
 
         if first_exchange:
             # Only a king message — no prior member responses
-            add_message(project, BRANCH, tid, from_="king", to="all", body="What do you think?")
+            add_message(thread_dir(project, tid), from_="king", to="all", body="What do you think?")
         else:
             # Simulate an established conversation with prior exchange
-            add_message(project, BRANCH, tid, from_="king", to="all", body="First question")
+            add_message(thread_dir(project, tid), from_="king", to="all", body="First question")
             for name in member_names:
-                add_message(project, BRANCH, tid, from_=name, to="king", body=f"Response from {name}")
-            add_message(project, BRANCH, tid, from_="king", to="all", body="Follow-up question")
+                add_message(thread_dir(project, tid), from_=name, to="king", body=f"Response from {name}")
+            add_message(thread_dir(project, tid), from_="king", to="all", body="Follow-up question")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         # Build fake council with fake members
@@ -1607,7 +1587,7 @@ class TestAutoTurns:
         tid = "council-at0"
         app_instance, members = self.make_app_with_council(project, tid, ["claude", "codex"], first_exchange=True)
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=True))
 
@@ -1625,7 +1605,7 @@ class TestAutoTurns:
         # auto_messages=-1 → len(members) = 2 sequential messages after broadcast
         app_instance, members = self.make_app_with_council(project, tid, ["claude", "codex"])
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -1642,7 +1622,7 @@ class TestAutoTurns:
         tid = "council-at1b"
         app_instance, members = self.make_app_with_council(project, tid, ["claude", "codex"], auto_rounds=2)
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -1659,7 +1639,7 @@ class TestAutoTurns:
         tid = "council-at2"
         app_instance, members = self.make_app_with_council(project, tid, ["claude", "codex"], auto_rounds=0)
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -1686,7 +1666,7 @@ class TestAutoTurns:
 
         members[0].query = interrupting_query
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -1713,7 +1693,7 @@ class TestAutoTurns:
 
         members[0].query = preempting_query
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -1732,7 +1712,7 @@ class TestAutoTurns:
         app_instance, members = self.make_app_with_council(project, tid, ["claude", "codex", "extra"], auto_rounds=2)
         app_instance.muted.add("codex")
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         # In real usage, parse_targets excludes muted members from targets
         asyncio.run(app_instance.run_chat_round(["claude", "extra"], 1, tdir, is_first_exchange=False))
@@ -1747,9 +1727,9 @@ class TestAutoTurns:
         from kingdom.tui.app import ChatApp
 
         tid = "council-at6"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         targets = app_instance.parse_targets("@claude What do you think?")
@@ -1785,7 +1765,7 @@ class TestAutoTurns:
 
             m.query = make_ordered_query(real_query, name)
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=True))
 
@@ -1833,7 +1813,7 @@ class TestAutoTurns:
 
             m.query = make_tracking_query(real_query, name)
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=True))
 
@@ -1872,7 +1852,7 @@ class TestAutoTurns:
 
             m.query = make_ordered_query(real_query, name)
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -1896,7 +1876,7 @@ class TestAutoTurns:
 
         members[0].query = error_query
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -1908,7 +1888,7 @@ class TestAutoTurns:
         """ChatApp should have a generation counter initialized to 0."""
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         assert app_instance.generation == 0
 
     def test_run_query_skips_persist_when_generation_stale(self, project: Path) -> None:
@@ -1920,9 +1900,9 @@ class TestAutoTurns:
         from kingdom.tui.app import ChatApp
 
         tid = "council-gen-stale"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         class FakeMember:
@@ -1934,10 +1914,10 @@ class TestAutoTurns:
                 app_instance.generation = 5
                 return AgentResponse(name="claude", text="Stale response")
 
-        stream_path = thread_dir(project, BRANCH, tid) / ".stream-claude.jsonl"
+        stream_path = thread_dir(project, tid) / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path, generation=1))
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 0, f"Stale response should not be persisted, got {len(messages)} messages"
 
     def test_run_query_persists_when_generation_matches(self, project: Path) -> None:
@@ -1949,9 +1929,9 @@ class TestAutoTurns:
         from kingdom.tui.app import ChatApp
 
         tid = "council-gen-match"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.generation = 1
 
@@ -1962,10 +1942,10 @@ class TestAutoTurns:
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
                 return AgentResponse(name="claude", text="Fresh response")
 
-        stream_path = thread_dir(project, BRANCH, tid) / ".stream-claude.jsonl"
+        stream_path = thread_dir(project, tid) / ".stream-claude.jsonl"
         asyncio.run(app_instance.run_query(FakeMember(), stream_path, generation=1))
 
-        messages = list_messages(project, BRANCH, tid)
+        messages = list_messages(thread_dir(project, tid))
         assert len(messages) == 1
         assert messages[0].body == "Fresh response"
 
@@ -1989,12 +1969,12 @@ class TestAutoTurns:
 
         members[0].query = preempting_query
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=True))
 
         # Neither broadcast response should be persisted since generation changed
-        msgs = list_messages(project, BRANCH, tid)
+        msgs = list_messages(thread_dir(project, tid))
         member_msgs = [m for m in msgs if m.from_ != "king"]
         assert len(member_msgs) == 0, (
             f"Stale broadcast results should not be persisted, got {len(member_msgs)} member messages"
@@ -2011,7 +1991,7 @@ class TestAutoTurns:
             project, tid, ["claude", "codex"], auto_rounds=1, mode="natural"
         )
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -2030,7 +2010,7 @@ class TestAutoTurns:
             project, tid, ["claude", "codex"], auto_rounds=2, mode="natural", first_exchange=True
         )
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=True))
 
@@ -2048,7 +2028,7 @@ class TestAutoTurns:
             project, tid, ["claude", "codex"], auto_rounds=5, mode="manual"
         )
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         # Manual mode: only mentioned targets, no auto-turns
         asyncio.run(app_instance.run_chat_round(["claude"], 1, tdir, is_first_exchange=False))
@@ -2067,7 +2047,7 @@ class TestAutoTurns:
             project, tid, ["claude", "codex"], auto_rounds=2, mode="broadcast"
         )
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=False))
 
@@ -2086,7 +2066,7 @@ class TestAutoTurns:
             project, tid, ["claude", "codex"], auto_rounds=3, mode="broadcast", first_exchange=True
         )
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         asyncio.run(app_instance.run_chat_round(["claude", "codex"], 1, tdir, is_first_exchange=True))
 
@@ -2105,7 +2085,7 @@ class TestAutoTurns:
         )
         app_instance.muted.add("codex")
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
         # Targets exclude muted (as parse_targets would)
         asyncio.run(app_instance.run_chat_round(["claude", "extra"], 1, tdir, is_first_exchange=False))
@@ -2170,11 +2150,10 @@ class TestMentionBumpAutoTurns:
 
     @pytest.fixture()
     def project(self, tmp_path: Path) -> Path:
-        from kingdom.state import ensure_base_layout, set_current_run
+
+        from kingdom.state import ensure_base_layout
 
         ensure_base_layout(tmp_path)
-        ensure_branch_layout(tmp_path, BRANCH)
-        set_current_run(tmp_path, BRANCH)
         return tmp_path
 
     def make_fake_member(self, name, response_text="Response"):
@@ -2202,18 +2181,18 @@ class TestMentionBumpAutoTurns:
         from kingdom.tui.app import ChatApp
 
         tid = "council-bump"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex", "extra"], "council")
-        add_message(project, BRANCH, tid, from_="king", to="all", body="First question")
+        create_thread(project, tid, ["king", "claude", "codex", "extra"], "council")
+        add_message(thread_dir(project, tid), from_="king", to="all", body="First question")
         for n in ["claude", "codex", "extra"]:
-            add_message(project, BRANCH, tid, from_=n, to="king", body=f"Response from {n}")
-        add_message(project, BRANCH, tid, from_="king", to="all", body="Follow-up")
+            add_message(thread_dir(project, tid), from_=n, to="king", body=f"Response from {n}")
+        add_message(thread_dir(project, tid), from_="king", to="all", body="Follow-up")
 
         # claude's response mentions @extra, so extra should be bumped ahead of codex
         claude_member = self.make_fake_member("claude", "I think @extra should respond")
         codex_member = self.make_fake_member("codex", "Regular response")
         extra_member = self.make_fake_member("extra", "Thanks for the mention")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         council = Council(members=[claude_member, codex_member, extra_member])
@@ -2242,7 +2221,7 @@ class TestMentionBumpAutoTurns:
 
             m.query = make_tracked(real_query, name)
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         app_instance.generation = 1
 
         # Patch shuffle to give deterministic order: claude, codex, extra
@@ -2263,11 +2242,11 @@ class TestChatSessionIsolation:
     sessions/{agent}.json files, causing cross-talk with concurrent workflows.
     """
 
-    def test_on_mount_does_not_set_member_base_branch(self, project: Path) -> None:
-        """on_mount should NOT set member.base/branch, so query_once won't write PIDs.
+    def test_on_mount_does_not_set_member_base(self, project: Path) -> None:
+        """on_mount should NOT set member.base, so query_once won't write PIDs.
 
         The on_mount code creates a Council and configures members. It should
-        set preamble but NOT base/branch (which would cause PID writes to shared
+        set preamble but NOT base (which would cause PID writes to shared
         session files).
         """
         from kingdom.council.council import Council
@@ -2276,14 +2255,12 @@ class TestChatSessionIsolation:
         # Simulate what on_mount does
         council = Council.create(base=project)
         for member in council.members:
-            # on_mount currently does: member.base = self.base; member.branch = self.branch
             # After fix, it should only set preamble
             member.preamble = CHAT_PREAMBLE.format(name=member.name)
 
-        # Verify members do NOT have base/branch set
+        # Verify members do NOT have base set
         for member in council.members:
             assert member.base is None, f"{member.name}.base should be None, got {member.base}"
-            assert member.branch is None, f"{member.name}.branch should be None, got {member.branch}"
 
     def test_chat_clears_session_id_after_query(self, project: Path) -> None:
         """run_query should reset member.session_id to None after each query."""
@@ -2295,10 +2272,10 @@ class TestChatSessionIsolation:
         from kingdom.tui.app import ChatApp
 
         tid = "council-iso2"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        add_message(project, BRANCH, tid, from_="king", to="all", body="Hello")
+        create_thread(project, tid, ["king", "claude"], "council")
+        add_message(thread_dir(project, tid), from_="king", to="all", body="Hello")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         # Build a fake member that returns a session_id
@@ -2308,7 +2285,7 @@ class TestChatSessionIsolation:
                 self.session_id = None
                 self.process = None
                 self.base = None
-                self.branch = None
+
                 self.preamble = ""
 
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
@@ -2320,7 +2297,7 @@ class TestChatSessionIsolation:
         app_instance.council = council
         app_instance.member_names = ["claude"]
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         stream_path = tdir / ".stream-claude.jsonl"
 
         asyncio.run(app_instance.run_query(fake, stream_path))
@@ -2338,10 +2315,10 @@ class TestChatSessionIsolation:
         from kingdom.tui.app import ChatApp
 
         tid = "council-iso3"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        add_message(project, BRANCH, tid, from_="king", to="all", body="Hello")
+        create_thread(project, tid, ["king", "claude"], "council")
+        add_message(thread_dir(project, tid), from_="king", to="all", body="Hello")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         # Track what session_id was used when building the command
@@ -2353,7 +2330,7 @@ class TestChatSessionIsolation:
                 self.session_id = None
                 self.process = None
                 self.base = None
-                self.branch = None
+
                 self.preamble = ""
 
             def query(self, prompt, timeout, stream_path=None, max_retries=0):
@@ -2366,12 +2343,12 @@ class TestChatSessionIsolation:
         app_instance.council = council
         app_instance.member_names = ["claude"]
 
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
 
         # First query
         asyncio.run(app_instance.run_query(fake, tdir / ".stream-claude.jsonl"))
         # Second query — should NOT pass the session_id from first query
-        add_message(project, BRANCH, tid, from_="king", to="all", body="Follow-up")
+        add_message(thread_dir(project, tid), from_="king", to="all", body="Follow-up")
         asyncio.run(app_instance.run_query(fake, tdir / ".stream-claude.jsonl"))
 
         assert session_ids_used[0] is None, "First query should use session_id=None"
@@ -2438,7 +2415,7 @@ class TestToggleThinking:
     def test_default_thinking_visibility(self) -> None:
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         assert app_instance.thinking_visibility == "auto"
 
     def test_toggle_cycles_auto_show_hide(self) -> None:
@@ -2447,7 +2424,7 @@ class TestToggleThinking:
 
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         app_instance.show_system_message = MagicMock()
         app_instance.query = MagicMock(return_value=[])
 
@@ -2468,7 +2445,7 @@ class TestToggleThinking:
 
         from kingdom.tui.app import ChatApp
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         app_instance.show_system_message = MagicMock()
         app_instance.query = MagicMock(return_value=[])
 
@@ -2491,7 +2468,7 @@ class TestToggleThinking:
         from kingdom.tui.app import ChatApp
         from kingdom.tui.widgets import ThinkingPanel
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         app_instance.show_system_message = MagicMock()
 
         panel1 = ThinkingPanel(sender="claude")
@@ -2513,7 +2490,7 @@ class TestToggleThinking:
         from kingdom.tui.app import ChatApp
         from kingdom.tui.widgets import ThinkingPanel
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         app_instance.show_system_message = MagicMock()
 
         panel = ThinkingPanel(sender="claude")
@@ -2535,7 +2512,7 @@ class TestToggleThinking:
         from kingdom.tui.app import ChatApp
         from kingdom.tui.widgets import ThinkingPanel
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         app_instance.show_system_message = MagicMock()
 
         panel = ThinkingPanel(sender="claude")
@@ -2559,7 +2536,7 @@ class TestToggleThinking:
         from kingdom.tui.app import ChatApp
         from kingdom.tui.widgets import ThinkingPanel
 
-        app_instance = ChatApp(base=Path("/tmp"), branch="main", thread_id="council-abc")
+        app_instance = ChatApp(base=Path("/tmp"), thread_id="council-abc")
         app_instance.show_system_message = MagicMock()
 
         panel = ThinkingPanel(sender="claude")
@@ -2586,8 +2563,8 @@ class TestToggleThinking:
         from kingdom.tui.app import ChatApp
 
         tid = "council-think-help"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        create_thread(project, tid, ["king", "claude"], "council")
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
         app_instance.show_system_message = MagicMock()
 
@@ -2605,22 +2582,21 @@ class TestToggleThinking:
         assert "ctrl+t" in keys
 
 
-class TestBuildBranchContext:
-    """Test branch context injection into chat system prompt."""
+class TestBuildProjectContext:
+    """Test project context injection into chat system prompt."""
 
-    def test_returns_branch_name(self, project: Path) -> None:
-        from kingdom.tui.app import build_branch_context
+    def test_returns_project_header(self, project: Path) -> None:
+        from kingdom.tui.app import build_project_context
 
-        ctx = build_branch_context(project, BRANCH)
-        assert "[Branch context]" in ctx
-        assert f"Branch: {BRANCH}" in ctx
+        ctx = build_project_context(project)
+        assert "[Project context]" in ctx
 
     def test_includes_tickets(self, project: Path) -> None:
-        from kingdom.state import branch_root
+        from kingdom.state import tickets_root
         from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
-        tickets_dir = branch_root(project, BRANCH) / "tickets"
+        tickets_dir = tickets_root(project)
         tickets_dir.mkdir(parents=True, exist_ok=True)
         write_ticket(
             Ticket(id="ab12", status="open", title="First ticket", priority=1),
@@ -2631,131 +2607,106 @@ class TestBuildBranchContext:
             tickets_dir / "cd34.md",
         )
 
-        ctx = build_branch_context(project, BRANCH)
-        assert "Tickets:" in ctx
-        assert "ab12" in ctx
-        assert "First ticket" in ctx
+        ctx = build_project_context(project)
+        assert "1 active project" in ctx
+        assert "ab12" not in ctx
+        assert "First ticket" not in ctx
         assert "cd34" in ctx
         assert "Second ticket" in ctx
         assert "in progress" in ctx  # underscores replaced with spaces
 
     def test_no_tickets_omits_tickets_section(self, project: Path) -> None:
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
-        ctx = build_branch_context(project, BRANCH)
-        assert "[Branch context]" in ctx
-        assert f"Branch: {BRANCH}" in ctx
+        ctx = build_project_context(project)
+        assert "[Project context]" in ctx
         assert "Tickets:" not in ctx
 
-    def test_preamble_includes_branch_context(self, project: Path) -> None:
+    def test_preamble_includes_project_context(self, project: Path) -> None:
         """on_mount should inject branch context into each member's preamble."""
         from kingdom.council.council import Council
-        from kingdom.state import branch_root
+        from kingdom.state import tickets_root
         from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import CHAT_PREAMBLE, build_branch_context
+        from kingdom.tui.app import CHAT_PREAMBLE, build_project_context
 
         # Create a ticket so context has something to show
-        tickets_dir = branch_root(project, BRANCH) / "tickets"
+        tickets_dir = tickets_root(project)
         tickets_dir.mkdir(parents=True, exist_ok=True)
         write_ticket(
-            Ticket(id="ef56", status="open", title="Test ticket", priority=2),
+            Ticket(id="ef56", status="in_progress", title="Test ticket", priority=2),
             tickets_dir / "ef56.md",
         )
 
         # Simulate what on_mount does
         council = Council.create(base=project)
-        branch_context = build_branch_context(project, BRANCH)
+        project_context = build_project_context(project)
         for member in council.members:
-            member.preamble = CHAT_PREAMBLE.format(name=member.name) + branch_context
+            member.preamble = CHAT_PREAMBLE.format(name=member.name) + project_context
 
         for member in council.members:
             assert "participating in a group discussion" in member.preamble
-            assert f"Branch: {BRANCH}" in member.preamble
+            assert "[Project context]" in member.preamble
             assert "ef56" in member.preamble
             assert "Test ticket" in member.preamble
 
     def test_context_ends_with_double_newline(self, project: Path) -> None:
         """Context block should end with double newline for clean separation."""
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
-        ctx = build_branch_context(project, BRANCH)
+        ctx = build_project_context(project)
         assert ctx.endswith("\n\n")
 
-    def test_ticket_priority_ordering(self, project: Path) -> None:
-        """Tickets should be listed in priority order (P1 first)."""
-        from kingdom.state import branch_root
-        from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import build_branch_context
-
-        tickets_dir = branch_root(project, BRANCH) / "tickets"
-        tickets_dir.mkdir(parents=True, exist_ok=True)
-        write_ticket(
-            Ticket(id="lo01", status="open", title="Low priority", priority=3),
-            tickets_dir / "lo01.md",
-        )
-        write_ticket(
-            Ticket(id="hi01", status="open", title="High priority", priority=1),
-            tickets_dir / "hi01.md",
-        )
-
-        ctx = build_branch_context(project, BRANCH)
-        # P1 should appear before P3
-        hi_pos = ctx.index("hi01")
-        lo_pos = ctx.index("lo01")
-        assert hi_pos < lo_pos
-
     def test_includes_execution_context_assignments(self, project: Path) -> None:
-        from kingdom.state import branch_root, record_execution_ticket_context, resolve_execution_context
+        from kingdom.state import record_execution_ticket_context, resolve_execution_context, tickets_root
         from kingdom.ticket import Ticket, write_ticket
-        from kingdom.tui.app import build_branch_context
+        from kingdom.tui.app import build_project_context
 
-        tickets_dir = branch_root(project, BRANCH) / "tickets"
+        tickets_dir = tickets_root(project)
         tickets_dir.mkdir(parents=True, exist_ok=True)
         with patch.dict(os.environ, {"KD_CONTEXT": "tui-session"}, clear=True):
             context = resolve_execution_context(host="codex", role="agent", cwd=project)
         assert context is not None
-        record_execution_ticket_context(project, context, "sess", feature=BRANCH)
+        record_execution_ticket_context(project, context, "sess", location="project")
         write_ticket(
             Ticket(id="sess", status="in_progress", title="Visible session", assignee=context.context_id),
             tickets_dir / "sess.md",
         )
 
-        branch_context = build_branch_context(project, BRANCH)
+        project_context = build_project_context(project)
 
-        assert "Contexts (concurrent agent sessions):" in branch_context
-        assert "codex" in branch_context
-        assert "agent" in branch_context
-        assert "sess" in branch_context
+        assert "1 active project" in project_context
+        assert "codex" in project_context
+        assert "sess" in project_context
 
 
 class TestStatusSlashCommand:
-    def test_status_shows_current_branch_and_sessions(self, project: Path) -> None:
+    def test_status_shows_work_and_sessions(self, project: Path) -> None:
         from unittest.mock import MagicMock
 
-        from kingdom.state import branch_root, record_execution_ticket_context, resolve_execution_context
+        from kingdom.state import record_execution_ticket_context, resolve_execution_context, tickets_root
         from kingdom.ticket import Ticket, write_ticket
         from kingdom.tui.app import ChatApp
 
         thread_id = "council-status"
-        create_thread(project, BRANCH, thread_id, ["king", "claude"], "council")
-        tickets_dir = branch_root(project, BRANCH) / "tickets"
+        create_thread(project, thread_id, ["king", "claude"], "council")
+        tickets_dir = tickets_root(project)
         tickets_dir.mkdir(parents=True, exist_ok=True)
         with patch.dict(os.environ, {"KD_CONTEXT": "tui-status-session"}, clear=True):
             context = resolve_execution_context(host="codex", cwd=project)
         assert context is not None
-        record_execution_ticket_context(project, context, "work", feature=BRANCH)
+        record_execution_ticket_context(project, context, "work", location="project")
         write_ticket(
             Ticket(id="work", status="in_progress", title="Status work", assignee=context.context_id),
             tickets_dir / "work.md",
         )
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=thread_id)
+        app_instance = ChatApp(base=project, thread_id=thread_id)
         app_instance.show_system_message = MagicMock()
 
         app_instance.handle_slash_command("/status")
 
         message = app_instance.show_system_message.call_args[0][0]
-        assert f"Branch: {BRANCH}" in message
-        assert "Contexts (concurrent agent sessions):" in message
+        assert "[Project context]" in message
+        assert "1 active project" in message
         assert "work" in message
 
 
@@ -2767,7 +2718,7 @@ class TestSendMessageQueue:
         from kingdom.tui.app import QueuedDelivery, load_pending_deliveries, write_pending_deliveries
 
         tid = "council-progress"
-        create_thread(project, BRANCH, tid, ["king", "claude", "codex"], "council")
+        create_thread(project, tid, ["king", "claude", "codex"], "council")
         delivery = QueuedDelivery(
             delivery_id="partial-delivery",
             body="Resume only unfinished members",
@@ -2778,7 +2729,7 @@ class TestSendMessageQueue:
             chat_mode="round_robin",
             auto_rounds=2,
         )
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
 
         write_pending_deliveries(tdir, deque([delivery]))
 
@@ -2792,26 +2743,24 @@ class TestSendMessageQueue:
         from kingdom.tui.app import ChatApp, QueuedDelivery, write_pending_deliveries
 
         tid = "council-restart"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
         delivery = QueuedDelivery(
             delivery_id="delivery-before-crash",
             body="Persisted before crash",
             targets=("claude",),
             to="claude",
         )
-        tdir = thread_dir(project, BRANCH, tid)
+        tdir = thread_dir(project, tid)
         write_pending_deliveries(tdir, deque([delivery]))
         add_message(
-            project,
-            BRANCH,
-            tid,
+            thread_dir(project, tid),
             from_="king",
             to="claude",
             body=delivery.body,
             delivery_id=delivery.delivery_id,
         )
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         app_instance.render_king_message = MagicMock()
 
         app_instance.restore_pending_deliveries(tdir)
@@ -2826,9 +2775,9 @@ class TestSendMessageQueue:
         from kingdom.tui.app import ChatApp, MessageLog
 
         tid = "council-dup1"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         app_instance.await_remove_member_panels = AsyncMock()
@@ -2866,9 +2815,9 @@ class TestSendMessageQueue:
         from kingdom.tui.app import ChatApp, MessageLog
 
         tid = "council-dup2"
-        create_thread(project, BRANCH, tid, ["king", "claude"], "council")
+        create_thread(project, tid, ["king", "claude"], "council")
 
-        app_instance = ChatApp(base=project, branch=BRANCH, thread_id=tid)
+        app_instance = ChatApp(base=project, thread_id=tid)
         list(app_instance.compose())
 
         mock_log = MagicMock(spec=MessageLog)
@@ -2930,7 +2879,6 @@ class TestFakeMemberProtocol:
             "preamble",  # set during on_mount
             "writable",  # set by cmd_writable
             "base",  # set during on_mount (optional)
-            "branch",  # set during on_mount (optional)
             "query",  # called to run queries
             "reset_session",  # called to clear session
         }

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from typer.testing import CliRunner
 
@@ -14,40 +15,26 @@ from kingdom.cli.council import council_app
 from kingdom.council import Council
 from kingdom.council.base import AgentResponse
 from kingdom.session import get_current_thread, set_current_thread
-from kingdom.state import ensure_branch_layout, set_current_run
-from kingdom.thread import list_messages
+from kingdom.state import ensure_base_layout
+from kingdom.thread import list_messages, thread_dir
 
 runner = CliRunner()
-
-BRANCH = "feature/council-test"
 
 
 def setup_project(base: Path) -> None:
     """Create a minimal project ready for council commands."""
-    ensure_branch_layout(base, BRANCH)
-    set_current_run(base, BRANCH)
-
-
-def mock_council_query(responses: dict[str, AgentResponse]):
-    """Return a patch that makes Council.query return the given responses."""
-    return patch.object(
-        Council,
-        "query",
-        return_value=responses,
-    )
+    ensure_base_layout(base)
 
 
 def mock_council_query_to_thread(responses: dict[str, AgentResponse]):
     """Return a patch that makes Council.query_to_thread return responses and call the callback."""
 
-    def side_effect(prompt, base, branch, thread_id, callback=None):
+    def side_effect(prompt, base, thread_id, callback=None):
         from kingdom.thread import add_message
 
         for name, resp in responses.items():
             add_message(
-                base,
-                branch,
-                thread_id,
+                thread_dir(base, thread_id),
                 from_=name,
                 to="king",
                 body=resp.thread_body(),
@@ -83,18 +70,6 @@ def make_responses(*names: str) -> dict[str, AgentResponse]:
 
 
 class TestCouncilAsk:
-    def test_ask_without_active_session_shows_guidance(self) -> None:
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            ensure_branch_layout(base, BRANCH)
-
-            result = runner.invoke(council_app, ["ask", "Question"])
-
-            assert result.exit_code == 1
-            assert "No active session" in result.output
-            assert "kd start <feature>" in result.output
-            assert "Traceback" not in result.output
-
     def test_ask_creates_thread_on_first_use(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()
@@ -108,12 +83,12 @@ class TestCouncilAsk:
             assert "Thread:" in result.output
 
             # Thread should have been created
-            current = get_current_thread(base, BRANCH)
+            current = get_current_thread(base)
             assert current is not None
             assert current.startswith("council-")
 
             # Messages should exist: 1 king + 2 responses = 3
-            messages = list_messages(base, BRANCH, current)
+            messages = list_messages(thread_dir(base, current))
             assert len(messages) == 3
             assert messages[0].from_ == "king"
             assert messages[0].body == "What is caching?"
@@ -127,17 +102,17 @@ class TestCouncilAsk:
             responses = make_responses("claude", "codex")
             with mock_council_query_to_thread(responses):
                 runner.invoke(council_app, ["ask", "First topic"])
-                first_thread = get_current_thread(base, BRANCH)
+                first_thread = get_current_thread(base)
 
                 runner.invoke(council_app, ["ask", "Second topic"])
-                second_thread = get_current_thread(base, BRANCH)
+                second_thread = get_current_thread(base)
 
             assert first_thread != second_thread
             assert second_thread.startswith("council-")
 
             # Each thread should have 3 messages (1 king + 2 responses)
-            assert len(list_messages(base, BRANCH, first_thread)) == 3
-            assert len(list_messages(base, BRANCH, second_thread)) == 3
+            assert len(list_messages(thread_dir(base, first_thread))) == 3
+            assert len(list_messages(thread_dir(base, second_thread))) == 3
 
     def test_ask_continue_reuses_thread(self) -> None:
         """--continue appends to the current thread."""
@@ -152,8 +127,8 @@ class TestCouncilAsk:
 
             assert result.exit_code == 0
 
-            current = get_current_thread(base, BRANCH)
-            messages = list_messages(base, BRANCH, current)
+            current = get_current_thread(base)
+            messages = list_messages(thread_dir(base, current))
             # 2 king messages + 4 responses = 6
             assert len(messages) == 6
             assert messages[0].body == "First question"
@@ -175,18 +150,13 @@ class TestCouncilAsk:
             base = Path.cwd()
             setup_project(base)
 
-            mock_result = MagicMock()
-            mock_result.stdout = '{"result": "Codex response", "session_id": "s1"}'
-            mock_result.stderr = ""
-            mock_result.returncode = 0
-
-            with patch("kingdom.council.base.subprocess.run", return_value=mock_result):
+            with patch("kingdom.council.base.CouncilMember.query", return_value=make_responses("codex")["codex"]):
                 result = runner.invoke(council_app, ["ask", "--to", "codex", "Tell me more"])
 
             assert result.exit_code == 0
 
-            current = get_current_thread(base, BRANCH)
-            messages = list_messages(base, BRANCH, current)
+            current = get_current_thread(base)
+            messages = list_messages(thread_dir(base, current))
             # 1 king + 1 codex = 2
             assert len(messages) == 2
             assert messages[0].to == "codex"
@@ -200,16 +170,11 @@ class TestCouncilAsk:
 
             from kingdom.thread import get_thread
 
-            mock_result = MagicMock()
-            mock_result.stdout = '{"result": "Codex says hi", "session_id": "s1"}'
-            mock_result.stderr = ""
-            mock_result.returncode = 0
-
-            with patch("kingdom.council.base.subprocess.run", return_value=mock_result):
+            with patch("kingdom.council.base.CouncilMember.query", return_value=make_responses("codex")["codex"]):
                 runner.invoke(council_app, ["ask", "--to", "codex", "Hello"])
 
-            current = get_current_thread(base, BRANCH)
-            meta = get_thread(base, BRANCH, current)
+            current = get_current_thread(base)
+            meta = get_thread(base, current)
             assert set(meta.members) == {"king", "codex"}
 
     def test_ask_to_unknown_member_fails(self) -> None:
@@ -229,7 +194,7 @@ class TestCouncilAsk:
             setup_project(base)
 
             # Set a stale pointer
-            set_current_thread(base, BRANCH, "council-gone")
+            set_current_thread(base, "council-gone")
 
             result = runner.invoke(council_app, ["ask", "--continue", "After stale"])
 
@@ -242,7 +207,7 @@ class TestCouncilAsk:
             setup_project(base)
 
             responses = make_responses("claude", "codex")
-            with mock_council_query(responses):
+            with mock_council_query_to_thread(responses):
                 result = runner.invoke(council_app, ["ask", "--json", "Test"])
 
             assert result.exit_code == 0
@@ -254,8 +219,8 @@ class TestCouncilAsk:
             assert data["responses"]["claude"]["model_source"] == "observed"
             assert data["responses"]["claude"]["effort"] == "high"
 
-            current = get_current_thread(base, BRANCH)
-            messages = list_messages(base, BRANCH, current)
+            current = get_current_thread(base)
+            messages = list_messages(thread_dir(base, current))
             claude_message = next(message for message in messages if message.from_ == "claude")
             assert claude_message.backend == "claude_code"
             assert claude_message.model == "claude-model"
@@ -290,7 +255,7 @@ class TestCouncilAsk:
 
             # Sessions should have been saved (even if resume_id is None,
             # the save_sessions call should not error)
-            state = get_agent_state(base, BRANCH, "claude")
+            state = get_agent_state(base, "claude")
             assert state.name == "claude"
 
 
@@ -319,7 +284,7 @@ class TestCouncilShow:
             responses = make_responses("claude", "codex")
             with mock_council_query_to_thread(responses):
                 runner.invoke(council_app, ["ask", "Question 1"])
-                thread_id = get_current_thread(base, BRANCH)
+                thread_id = get_current_thread(base)
 
             result = runner.invoke(council_app, ["show", thread_id])
 
@@ -335,23 +300,23 @@ class TestCouncilShow:
             setup_project(base)
 
             # Create two threads with explicit timestamps so ordering is deterministic
-            create_thread(base, BRANCH, "council-old", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-old", from_="king", to="all", body="Old topic")
-            add_message(base, BRANCH, "council-old", from_="claude", to="king", body="Old response")
+            create_thread(base, "council-old", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-old"), from_="king", to="all", body="Old topic")
+            add_message(thread_dir(base, "council-old"), from_="claude", to="king", body="Old response")
 
             # Patch created_at on the second thread to be later
-            create_thread(base, BRANCH, "council-new", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-new", from_="king", to="all", body="New topic")
-            add_message(base, BRANCH, "council-new", from_="claude", to="king", body="New response")
+            create_thread(base, "council-new", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-new"), from_="king", to="all", body="New topic")
+            add_message(thread_dir(base, "council-new"), from_="claude", to="king", body="New response")
 
             from kingdom.thread import threads_root
 
-            new_meta = json.loads((threads_root(base, BRANCH) / "council-new" / "thread.json").read_text())
+            new_meta = json.loads((threads_root(base) / "council-new" / "thread.json").read_text())
             new_meta["created_at"] = "2099-01-01T00:00:00Z"
-            (threads_root(base, BRANCH) / "council-new" / "thread.json").write_text(json.dumps(new_meta))
+            (threads_root(base) / "council-new" / "thread.json").write_text(json.dumps(new_meta))
 
             # Clear the current_thread pointer
-            set_current_thread(base, BRANCH, None)
+            set_current_thread(base, None)
 
             result = runner.invoke(council_app, ["show"])
 
@@ -385,22 +350,22 @@ def setup_multi_turn_thread(base: Path) -> str:
     from kingdom.thread import add_message, create_thread
 
     thread_id = "council-multi-turn"
-    create_thread(base, BRANCH, thread_id, ["king", "claude", "codex"], "council")
+    create_thread(base, thread_id, ["king", "claude", "codex"], "council")
 
     # Turn 1
-    add_message(base, BRANCH, thread_id, from_="king", to="all", body="Question one?")
-    add_message(base, BRANCH, thread_id, from_="claude", to="king", body="Answer 1 from claude")
-    add_message(base, BRANCH, thread_id, from_="codex", to="king", body="Answer 1 from codex")
+    add_message(thread_dir(base, thread_id), from_="king", to="all", body="Question one?")
+    add_message(thread_dir(base, thread_id), from_="claude", to="king", body="Answer 1 from claude")
+    add_message(thread_dir(base, thread_id), from_="codex", to="king", body="Answer 1 from codex")
 
     # Turn 2
-    add_message(base, BRANCH, thread_id, from_="king", to="all", body="Question two?")
-    add_message(base, BRANCH, thread_id, from_="claude", to="king", body="Answer 2 from claude")
-    add_message(base, BRANCH, thread_id, from_="codex", to="king", body="Answer 2 from codex")
+    add_message(thread_dir(base, thread_id), from_="king", to="all", body="Question two?")
+    add_message(thread_dir(base, thread_id), from_="claude", to="king", body="Answer 2 from claude")
+    add_message(thread_dir(base, thread_id), from_="codex", to="king", body="Answer 2 from codex")
 
     # Turn 3
-    add_message(base, BRANCH, thread_id, from_="king", to="all", body="Question three?")
-    add_message(base, BRANCH, thread_id, from_="claude", to="king", body="Answer 3 from claude")
-    add_message(base, BRANCH, thread_id, from_="codex", to="king", body="Answer 3 from codex")
+    add_message(thread_dir(base, thread_id), from_="king", to="all", body="Question three?")
+    add_message(thread_dir(base, thread_id), from_="claude", to="king", body="Answer 3 from claude")
+    add_message(thread_dir(base, thread_id), from_="codex", to="king", body="Answer 3 from codex")
 
     return thread_id
 
@@ -517,18 +482,6 @@ class TestCouncilShowPagination:
 
 
 class TestCouncilList:
-    def test_list_without_active_session_shows_guidance(self) -> None:
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            ensure_branch_layout(base, BRANCH)
-
-            result = runner.invoke(council_app, ["list"])
-
-            assert result.exit_code == 1
-            assert "No active session" in result.output
-            assert "kd start <feature>" in result.output
-            assert "Traceback" not in result.output
-
     def test_list_no_threads(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()
@@ -593,9 +546,9 @@ class TestCouncilList:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-mixed", ["king", "claude", "codex"], "council")
-            add_message(base, BRANCH, "council-mixed", from_="king", to="all", body="Question?")
-            add_message(base, BRANCH, "council-mixed", from_="claude", to="king", body="Good answer")
+            create_thread(base, "council-mixed", ["king", "claude", "codex"], "council")
+            add_message(thread_dir(base, "council-mixed"), from_="king", to="all", body="Question?")
+            add_message(thread_dir(base, "council-mixed"), from_="claude", to="king", body="Good answer")
             # codex has not responded — pending
 
             result = runner.invoke(council_app, ["list"])
@@ -611,11 +564,11 @@ class TestCouncilList:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-err", ["king", "claude", "codex"], "council")
-            add_message(base, BRANCH, "council-err", from_="king", to="all", body="Question?")
-            add_message(base, BRANCH, "council-err", from_="claude", to="king", body="Good answer")
+            create_thread(base, "council-err", ["king", "claude", "codex"], "council")
+            add_message(thread_dir(base, "council-err"), from_="king", to="all", body="Question?")
+            add_message(thread_dir(base, "council-err"), from_="claude", to="king", body="Good answer")
             add_message(
-                base, BRANCH, "council-err", from_="codex", to="king", body="*Error: Exit code 1*", status="error"
+                thread_dir(base, "council-err"), from_="codex", to="king", body="*Error: Exit code 1*", status="error"
             )
 
             result = runner.invoke(council_app, ["list"])
@@ -651,10 +604,10 @@ class TestCouncilList:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-count", ["king", "claude", "codex"], "council")
-            add_message(base, BRANCH, "council-count", from_="king", to="all", body="Question?")
-            add_message(base, BRANCH, "council-count", from_="claude", to="king", body="Answer 1")
-            add_message(base, BRANCH, "council-count", from_="codex", to="king", body="Answer 2")
+            create_thread(base, "council-count", ["king", "claude", "codex"], "council")
+            add_message(thread_dir(base, "council-count"), from_="king", to="all", body="Question?")
+            add_message(thread_dir(base, "council-count"), from_="claude", to="king", body="Answer 1")
+            add_message(thread_dir(base, "council-count"), from_="codex", to="king", body="Answer 2")
 
             result = runner.invoke(council_app, ["list"])
 
@@ -669,8 +622,8 @@ class TestCouncilList:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-one", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-one", from_="king", to="all", body="Question?")
+            create_thread(base, "council-one", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-one"), from_="king", to="all", body="Question?")
 
             result = runner.invoke(council_app, ["list"])
 
@@ -707,6 +660,31 @@ def enter_async_patches(stack):
 
 
 class TestCouncilAskAsync:
+    def test_detached_worker_resumes_callers_tty_session(self, project: Path) -> None:
+        from kingdom.council.worker import main
+        from kingdom.session import get_agent_state, update_agent_state
+
+        with patch.dict(os.environ, {"KD_BASE": str(project)}, clear=True), patch("os.ttyname") as tty:
+            tty.return_value = "/dev/ttys001"
+            update_agent_state(project, "claude", resume_id="previous")
+            with patch("subprocess.Popen") as dispatch:
+                result = runner.invoke(council_app, ["ask", "--async", "--no-watch", "--to", "claude", "Hi"])
+            assert result.exit_code == 0, result.output
+
+            def query(council: Council, prompt: str, base: Path, thread_id: str) -> None:
+                assert council.members[0].session_id == "previous"
+                council.members[0].session_id = "updated"
+
+            # Run the dispatched worker with no terminal and no live model calls.
+            tty.side_effect = OSError
+            worker_env = dispatch.call_args.kwargs.get("env", os.environ.copy())
+            with patch.dict(os.environ, worker_env, clear=True), patch.object(Council, "query_to_thread", query):
+                main(dispatch.call_args.args[0][3:])
+
+            assert get_agent_state(project, "claude").resume_id is None
+            tty.side_effect = None
+            assert get_agent_state(project, "claude").resume_id == "updated"
+
     def test_no_watch_returns_immediately(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()
@@ -734,12 +712,12 @@ class TestCouncilAskAsync:
                 enter_async_patches(stack)
                 runner.invoke(council_app, ["ask", "--async", "--no-watch", "Async question"])
 
-            current = get_current_thread(base, BRANCH)
+            current = get_current_thread(base)
             assert current is not None
             assert current.startswith("council-")
 
             # King message should exist (responses are handled by worker subprocess)
-            messages = list_messages(base, BRANCH, current)
+            messages = list_messages(thread_dir(base, current))
             assert len(messages) == 1
             assert messages[0].from_ == "king"
             assert messages[0].body == "Async question"
@@ -772,7 +750,7 @@ class TestCouncilWatch:
             with mock_council_query_to_thread(responses):
                 runner.invoke(council_app, ["ask", "Test question"])
 
-            current = get_current_thread(base, BRANCH)
+            current = get_current_thread(base)
             result = runner.invoke(council_app, ["watch", current])
 
             assert result.exit_code == 0
@@ -807,7 +785,7 @@ class TestCouncilWatch:
             with mock_council_query_to_thread(responses):
                 runner.invoke(council_app, ["ask", "Test"])
 
-            current = get_current_thread(base, BRANCH)
+            current = get_current_thread(base)
             result = runner.invoke(council_app, ["watch", current])
 
             assert result.exit_code == 0
@@ -821,15 +799,10 @@ class TestCouncilWatch:
             base = Path.cwd()
             setup_project(base)
 
-            mock_result = MagicMock()
-            mock_result.stdout = '{"result": "Codex reply", "session_id": "s1"}'
-            mock_result.stderr = ""
-            mock_result.returncode = 0
-
-            with patch("kingdom.council.base.subprocess.run", return_value=mock_result):
+            with patch("kingdom.council.base.CouncilMember.query", return_value=make_responses("codex")["codex"]):
                 runner.invoke(council_app, ["ask", "--to", "codex", "Targeted question"])
 
-            current = get_current_thread(base, BRANCH)
+            current = get_current_thread(base)
             result = runner.invoke(council_app, ["watch", current, "--timeout", "1"])
 
             assert result.exit_code == 0
@@ -853,10 +826,10 @@ class TestCouncilWatch:
             with mock_council_query_to_thread(responses):
                 runner.invoke(council_app, ["ask", "First question"])
 
-            current = get_current_thread(base, BRANCH)
+            current = get_current_thread(base)
 
             # Round 2: king asks again but no responses yet
-            add_message(base, BRANCH, current, from_="king", to="all", body="Second question")
+            add_message(thread_dir(base, current), from_="king", to="all", body="Second question")
 
             result = runner.invoke(council_app, ["watch", current, "--timeout", "1"])
 
@@ -873,18 +846,13 @@ class TestCouncilMentions:
             base = Path.cwd()
             setup_project(base)
 
-            mock_result = MagicMock()
-            mock_result.stdout = '{"result": "Codex reply", "session_id": "s1"}'
-            mock_result.stderr = ""
-            mock_result.returncode = 0
-
-            with patch("kingdom.council.base.subprocess.run", return_value=mock_result):
+            with patch("kingdom.council.base.CouncilMember.query", return_value=make_responses("codex")["codex"]):
                 result = runner.invoke(council_app, ["ask", "@codex what do you think?"])
 
             assert result.exit_code == 0
 
-            current = get_current_thread(base, BRANCH)
-            messages = list_messages(base, BRANCH, current)
+            current = get_current_thread(base)
+            messages = list_messages(thread_dir(base, current))
             # 1 king + 1 codex = 2
             assert len(messages) == 2
             assert messages[1].from_ == "codex"
@@ -900,8 +868,8 @@ class TestCouncilMentions:
 
             assert result.exit_code == 0
 
-            current = get_current_thread(base, BRANCH)
-            messages = list_messages(base, BRANCH, current)
+            current = get_current_thread(base)
+            messages = list_messages(thread_dir(base, current))
             # 1 king + 2 responses = 3
             assert len(messages) == 3
             names = {m.from_ for m in messages if m.from_ != "king"}
@@ -918,8 +886,8 @@ class TestCouncilMentions:
 
             assert result.exit_code == 0
 
-            current = get_current_thread(base, BRANCH)
-            messages = list_messages(base, BRANCH, current)
+            current = get_current_thread(base)
+            messages = list_messages(thread_dir(base, current))
             assert len(messages) == 3  # king + 2 responses
 
     def test_unknown_mention_fails(self) -> None:
@@ -938,17 +906,12 @@ class TestCouncilMentions:
             base = Path.cwd()
             setup_project(base)
 
-            mock_result = MagicMock()
-            mock_result.stdout = '{"result": "Claude reply", "session_id": "s1"}'
-            mock_result.stderr = ""
-            mock_result.returncode = 0
-
-            with patch("kingdom.council.base.subprocess.run", return_value=mock_result):
+            with patch("kingdom.council.base.CouncilMember.query", return_value=make_responses("claude")["claude"]):
                 result = runner.invoke(council_app, ["ask", "--to", "claude", "@codex what?"])
 
             assert result.exit_code == 0
-            current = get_current_thread(base, BRANCH)
-            messages = list_messages(base, BRANCH, current)
+            current = get_current_thread(base)
+            messages = list_messages(thread_dir(base, current))
             assert messages[1].from_ == "claude"
 
 
@@ -978,10 +941,10 @@ class TestCouncilStatus:
             setup_project(base)
 
             # Create thread manually with only one response
-            create_thread(base, BRANCH, "council-test", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-test")
-            add_message(base, BRANCH, "council-test", from_="king", to="all", body="Question")
-            add_message(base, BRANCH, "council-test", from_="claude", to="king", body="My answer")
+            create_thread(base, "council-test", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-test")
+            add_message(thread_dir(base, "council-test"), from_="king", to="all", body="Question")
+            add_message(thread_dir(base, "council-test"), from_="claude", to="king", body="My answer")
 
             result = runner.invoke(council_app, ["status"])
 
@@ -999,7 +962,7 @@ class TestCouncilStatus:
             with mock_council_query_to_thread(responses):
                 runner.invoke(council_app, ["ask", "Test"])
 
-            thread_id = get_current_thread(base, BRANCH)
+            thread_id = get_current_thread(base)
             result = runner.invoke(council_app, ["status", thread_id])
 
             assert result.exit_code == 0
@@ -1029,15 +992,15 @@ class TestCouncilStatus:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-test", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-test")
-            add_message(base, BRANCH, "council-test", from_="king", to="all", body="Q")
-            add_message(base, BRANCH, "council-test", from_="claude", to="king", body="A")
+            create_thread(base, "council-test", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-test")
+            add_message(thread_dir(base, "council-test"), from_="king", to="all", body="Q")
+            add_message(thread_dir(base, "council-test"), from_="claude", to="king", body="A")
 
             # Create a log file for claude
             from kingdom.state import logs_root
 
-            log_dir = logs_root(base, BRANCH)
+            log_dir = logs_root(base)
             log_dir.mkdir(parents=True, exist_ok=True)
             (log_dir / "council-claude.log").write_text("some log output")
 
@@ -1067,24 +1030,24 @@ class TestCouncilStatus:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-old", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-old", from_="king", to="all", body="Old")
-            add_message(base, BRANCH, "council-old", from_="claude", to="king", body="Reply")
+            create_thread(base, "council-old", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-old"), from_="king", to="all", body="Old")
+            add_message(thread_dir(base, "council-old"), from_="claude", to="king", body="Reply")
 
-            create_thread(base, BRANCH, "council-recent", ["king", "codex"], "council")
-            add_message(base, BRANCH, "council-recent", from_="king", to="all", body="New")
+            create_thread(base, "council-recent", ["king", "codex"], "council")
+            add_message(thread_dir(base, "council-recent"), from_="king", to="all", body="New")
 
             # Ensure council-recent sorts last
             import json
 
             from kingdom.thread import threads_root
 
-            meta_path = threads_root(base, BRANCH) / "council-recent" / "thread.json"
+            meta_path = threads_root(base) / "council-recent" / "thread.json"
             meta = json.loads(meta_path.read_text())
             meta["created_at"] = "2099-01-01T00:00:00Z"
             meta_path.write_text(json.dumps(meta))
 
-            set_current_thread(base, BRANCH, None)
+            set_current_thread(base, None)
 
             result = runner.invoke(council_app, ["status"])
 
@@ -1100,12 +1063,12 @@ class TestCouncilStatus:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-err", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-err")
-            add_message(base, BRANCH, "council-err", from_="king", to="all", body="Q")
-            add_message(base, BRANCH, "council-err", from_="claude", to="king", body="Good")
+            create_thread(base, "council-err", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-err")
+            add_message(thread_dir(base, "council-err"), from_="king", to="all", body="Q")
+            add_message(thread_dir(base, "council-err"), from_="claude", to="king", body="Good")
             add_message(
-                base, BRANCH, "council-err", from_="codex", to="king", body="*Error: Exit code 1*", status="error"
+                thread_dir(base, "council-err"), from_="codex", to="king", body="*Error: Exit code 1*", status="error"
             )
 
             result = runner.invoke(council_app, ["status"])
@@ -1123,14 +1086,12 @@ class TestCouncilStatus:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-to", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-to")
-            add_message(base, BRANCH, "council-to", from_="king", to="all", body="Q")
-            add_message(base, BRANCH, "council-to", from_="claude", to="king", body="Good")
+            create_thread(base, "council-to", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-to")
+            add_message(thread_dir(base, "council-to"), from_="king", to="all", body="Q")
+            add_message(thread_dir(base, "council-to"), from_="claude", to="king", body="Good")
             add_message(
-                base,
-                BRANCH,
-                "council-to",
+                thread_dir(base, "council-to"),
                 from_="codex",
                 to="king",
                 body="*Error: Timeout after 600s*",
@@ -1151,12 +1112,12 @@ class TestCouncilStatus:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-run", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-run")
-            add_message(base, BRANCH, "council-run", from_="king", to="all", body="Q")
+            create_thread(base, "council-run", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-run")
+            add_message(thread_dir(base, "council-run"), from_="king", to="all", body="Q")
 
             # Simulate active stream file for claude
-            tdir = thread_dir(base, BRANCH, "council-run")
+            tdir = thread_dir(base, "council-run")
             (tdir / ".stream-claude.jsonl").write_text('{"type":"event"}\n')
 
             result = runner.invoke(council_app, ["status"])
@@ -1239,18 +1200,6 @@ def init_git_repo():
 
 
 class TestCouncilReview:
-    def test_review_without_active_session_shows_guidance(self) -> None:
-        with runner.isolated_filesystem():
-            base = Path.cwd()
-            ensure_branch_layout(base, BRANCH)
-
-            result = runner.invoke(council_app, ["review", "--base", "master"])
-
-            assert result.exit_code == 1
-            assert "No active session" in result.output
-            assert "kd start <feature>" in result.output
-            assert "Traceback" not in result.output
-
     def test_review_untracked_only_exits_with_recovery(self) -> None:
         with runner.isolated_filesystem():
             base = Path.cwd()
@@ -1388,7 +1337,7 @@ class TestCouncilReview:
 
             captured_prompt = []
 
-            def capture_query(prompt, base_path, branch, thread_id, callback=None):
+            def capture_query(prompt, base_path, thread_id, callback=None):
                 captured_prompt.append(prompt)
                 return {}
 
@@ -1458,7 +1407,7 @@ class TestCouncilRetry:
             result = runner.invoke(council_app, ["retry"])
 
             assert result.exit_code == 1
-            assert "No council threads" in result.output
+            assert "kd council retry <id>" in result.output
 
     def test_retry_all_ok(self) -> None:
         """Retry when all members responded successfully should say nothing to retry."""
@@ -1469,11 +1418,11 @@ class TestCouncilRetry:
             setup_project(base)
 
             thread_id = "council-retry-test"
-            create_thread(base, BRANCH, thread_id, ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, thread_id)
-            add_message(base, BRANCH, thread_id, from_="king", to="all", body="test question")
-            add_message(base, BRANCH, thread_id, from_="claude", to="king", body="Good response")
-            add_message(base, BRANCH, thread_id, from_="codex", to="king", body="Also good")
+            create_thread(base, thread_id, ["king", "claude", "codex"], "council")
+            set_current_thread(base, thread_id)
+            add_message(thread_dir(base, thread_id), from_="king", to="all", body="test question")
+            add_message(thread_dir(base, thread_id), from_="claude", to="king", body="Good response")
+            add_message(thread_dir(base, thread_id), from_="codex", to="king", body="Also good")
 
             result = runner.invoke(council_app, ["retry"])
 
@@ -1489,12 +1438,16 @@ class TestCouncilRetry:
             setup_project(base)
 
             thread_id = "council-retry-fail"
-            create_thread(base, BRANCH, thread_id, ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, thread_id)
-            add_message(base, BRANCH, thread_id, from_="king", to="all", body="test question")
-            add_message(base, BRANCH, thread_id, from_="claude", to="king", body="Good response")
+            create_thread(base, thread_id, ["king", "claude", "codex"], "council")
+            set_current_thread(base, thread_id)
+            add_message(thread_dir(base, thread_id), from_="king", to="all", body="test question")
+            add_message(thread_dir(base, thread_id), from_="claude", to="king", body="Good response")
             add_message(
-                base, BRANCH, thread_id, from_="codex", to="king", body="*Error: Timeout after 600s*", status="timeout"
+                thread_dir(base, thread_id),
+                from_="codex",
+                to="king",
+                body="*Error: Timeout after 600s*",
+                status="timeout",
             )
 
             # Mock query_to_thread to handle the retry
@@ -1514,12 +1467,12 @@ class TestCouncilRetry:
             base = Path.cwd()
             setup_project(base)
             thread_id = "council-retry-latest"
-            create_thread(base, BRANCH, thread_id, ["king", "codex"], "council")
-            set_current_thread(base, BRANCH, thread_id)
-            add_message(base, BRANCH, thread_id, from_="king", to="codex", body="question")
-            add_message(base, BRANCH, thread_id, from_="codex", to="king", body="first", status="complete")
-            add_message(base, BRANCH, thread_id, from_="codex", to="king", body="failed", status="error")
-            assert thread_response_status(base, BRANCH, thread_id).member_states["codex"].state == "errored"
+            create_thread(base, thread_id, ["king", "codex"], "council")
+            set_current_thread(base, thread_id)
+            add_message(thread_dir(base, thread_id), from_="king", to="codex", body="question")
+            add_message(thread_dir(base, thread_id), from_="codex", to="king", body="first", status="complete")
+            add_message(thread_dir(base, thread_id), from_="codex", to="king", body="failed", status="error")
+            assert thread_response_status(base, thread_id).member_states["codex"].state == "errored"
 
             with mock_council_query_to_thread({"codex": AgentResponse(name="codex", text="Recovered", elapsed=0)}):
                 result = runner.invoke(council_app, ["retry"])
@@ -1536,10 +1489,10 @@ class TestCouncilRetry:
             setup_project(base)
 
             thread_id = "council-retry-miss"
-            create_thread(base, BRANCH, thread_id, ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, thread_id)
-            add_message(base, BRANCH, thread_id, from_="king", to="all", body="test question")
-            add_message(base, BRANCH, thread_id, from_="claude", to="king", body="Good response")
+            create_thread(base, thread_id, ["king", "claude", "codex"], "council")
+            set_current_thread(base, thread_id)
+            add_message(thread_dir(base, thread_id), from_="king", to="all", body="test question")
+            add_message(thread_dir(base, thread_id), from_="claude", to="king", body="Good response")
             # codex never responded
 
             retry_responses = {
@@ -1561,11 +1514,15 @@ class TestCouncilRetry:
 
             # Thread has all members, but last ask was targeted to codex only
             thread_id = "council-retry-target"
-            create_thread(base, BRANCH, thread_id, ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, thread_id)
-            add_message(base, BRANCH, thread_id, from_="king", to="codex", body="targeted question")
+            create_thread(base, thread_id, ["king", "claude", "codex"], "council")
+            set_current_thread(base, thread_id)
+            add_message(thread_dir(base, thread_id), from_="king", to="codex", body="targeted question")
             add_message(
-                base, BRANCH, thread_id, from_="codex", to="king", body="*Error: Timeout after 600s*", status="timeout"
+                thread_dir(base, thread_id),
+                from_="codex",
+                to="king",
+                body="*Error: Timeout after 600s*",
+                status="timeout",
             )
 
             retry_responses = {
@@ -1611,7 +1568,7 @@ class TestNoResultsMessages:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-empty", ["king", "claude"], "council")
+            create_thread(base, "council-empty", ["king", "claude"], "council")
 
             result = runner.invoke(council_app, ["show", "council-empty"])
 
@@ -1631,9 +1588,9 @@ class TestCouncilThreadResolution:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-ab12", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-ab12", from_="king", to="all", body="Hello")
-            add_message(base, BRANCH, "council-ab12", from_="claude", to="king", body="Hi")
+            create_thread(base, "council-ab12", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-ab12"), from_="king", to="all", body="Hello")
+            add_message(thread_dir(base, "council-ab12"), from_="claude", to="king", body="Hi")
 
             result = runner.invoke(council_app, ["show", "council-ab"])
 
@@ -1648,10 +1605,10 @@ class TestCouncilThreadResolution:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-cd34", ["king", "claude"], "council")
-            set_current_thread(base, BRANCH, "council-cd34")
-            add_message(base, BRANCH, "council-cd34", from_="king", to="all", body="Q")
-            add_message(base, BRANCH, "council-cd34", from_="claude", to="king", body="A")
+            create_thread(base, "council-cd34", ["king", "claude"], "council")
+            set_current_thread(base, "council-cd34")
+            add_message(thread_dir(base, "council-cd34"), from_="king", to="all", body="Q")
+            add_message(thread_dir(base, "council-cd34"), from_="claude", to="king", body="A")
 
             result = runner.invoke(council_app, ["status", "council-cd"])
 
@@ -1666,11 +1623,11 @@ class TestCouncilThreadResolution:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-ab01", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-ab01", from_="king", to="all", body="Topic one")
+            create_thread(base, "council-ab01", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-ab01"), from_="king", to="all", body="Topic one")
 
-            create_thread(base, BRANCH, "council-ab02", ["king", "codex"], "council")
-            add_message(base, BRANCH, "council-ab02", from_="king", to="all", body="Topic two")
+            create_thread(base, "council-ab02", ["king", "codex"], "council")
+            add_message(thread_dir(base, "council-ab02"), from_="king", to="all", body="Topic two")
 
             result = runner.invoke(council_app, ["show", "council-ab"])
 
@@ -1689,8 +1646,8 @@ class TestCouncilThreadResolution:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-ab12", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-ab12", from_="king", to="all", body="Known topic")
+            create_thread(base, "council-ab12", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-ab12"), from_="king", to="all", body="Known topic")
 
             result = runner.invoke(council_app, ["show", "council-zzzz"])
 
@@ -1720,12 +1677,12 @@ class TestCouncilThreadResolution:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-first", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-first", from_="king", to="all", body="First")
-            add_message(base, BRANCH, "council-first", from_="claude", to="king", body="Reply")
+            create_thread(base, "council-first", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-first"), from_="king", to="all", body="First")
+            add_message(thread_dir(base, "council-first"), from_="claude", to="king", body="Reply")
 
             # Clear the current thread pointer
-            set_current_thread(base, BRANCH, None)
+            set_current_thread(base, None)
 
             result = runner.invoke(council_app, ["status"])
 
@@ -1740,12 +1697,12 @@ class TestCouncilThreadResolution:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-real", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-real", from_="king", to="all", body="Question")
-            add_message(base, BRANCH, "council-real", from_="claude", to="king", body="Answer")
+            create_thread(base, "council-real", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-real"), from_="king", to="all", body="Question")
+            add_message(thread_dir(base, "council-real"), from_="claude", to="king", body="Answer")
 
             # Set a stale pointer
-            set_current_thread(base, BRANCH, "council-deleted")
+            set_current_thread(base, "council-deleted")
 
             result = runner.invoke(council_app, ["status"])
 
@@ -1763,7 +1720,7 @@ class TestCouncilThreadResolution:
             with mock_council_query_to_thread(responses):
                 runner.invoke(council_app, ["ask", "Test question"])
 
-            current = get_current_thread(base, BRANCH)
+            current = get_current_thread(base)
             # Use just the first characters as prefix
             prefix = current[:10]
 
@@ -1780,11 +1737,11 @@ class TestCouncilThreadResolution:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-ef56", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-ef56")
-            add_message(base, BRANCH, "council-ef56", from_="king", to="all", body="test question")
-            add_message(base, BRANCH, "council-ef56", from_="claude", to="king", body="Good response")
-            add_message(base, BRANCH, "council-ef56", from_="codex", to="king", body="Also good")
+            create_thread(base, "council-ef56", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-ef56")
+            add_message(thread_dir(base, "council-ef56"), from_="king", to="all", body="test question")
+            add_message(thread_dir(base, "council-ef56"), from_="claude", to="king", body="Good response")
+            add_message(thread_dir(base, "council-ef56"), from_="codex", to="king", body="Also good")
 
             result = runner.invoke(council_app, ["retry", "council-ef"])
 
@@ -1836,8 +1793,8 @@ class TestCouncilArchiveThreads:
         with runner.isolated_filesystem():
             base = Path.cwd()
             setup_project(base)
-            create_thread(base, BRANCH, "council-dupl", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-dupl", from_="king", to="all", body="Current branch msg")
+            create_thread(base, "council-dupl", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-dupl"), from_="king", to="all", body="Current branch msg")
             self.setup_archive_thread(base, "old-branch", "council-dupl", [("king", "Old archived msg")])
 
             result = runner.invoke(council_app, ["show", "council-dupl"])
@@ -1869,8 +1826,8 @@ class TestCouncilArchiveThreads:
         with runner.isolated_filesystem():
             base = Path.cwd()
             setup_project(base)
-            create_thread(base, BRANCH, "council-curr", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-curr", from_="king", to="all", body="Current topic")
+            create_thread(base, "council-curr", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-curr"), from_="king", to="all", body="Current topic")
             self.setup_archive_thread(base, "old-branch", "council-old1", [("king", "Archived topic")])
 
             result = runner.invoke(council_app, ["list", "--all"])
@@ -1888,8 +1845,8 @@ class TestCouncilArchiveThreads:
         with runner.isolated_filesystem():
             base = Path.cwd()
             setup_project(base)
-            create_thread(base, BRANCH, "council-loc1", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-loc1", from_="king", to="all", body="Local topic")
+            create_thread(base, "council-loc1", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-loc1"), from_="king", to="all", body="Local topic")
             self.setup_archive_thread(base, "old-branch", "council-arc1", [("king", "Archived topic")])
 
             result = runner.invoke(council_app, ["list"])
@@ -1909,10 +1866,10 @@ class TestCouncilListJson:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-ab12", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-ab12")
-            add_message(base, BRANCH, "council-ab12", from_="king", to="all", body="Review this design")
-            add_message(base, BRANCH, "council-ab12", from_="claude", to="king", body="Looks good")
+            create_thread(base, "council-ab12", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-ab12")
+            add_message(thread_dir(base, "council-ab12"), from_="king", to="all", body="Review this design")
+            add_message(thread_dir(base, "council-ab12"), from_="claude", to="king", body="Looks good")
 
             result = runner.invoke(council_app, ["list", "--json"])
 
@@ -1951,10 +1908,10 @@ class TestCouncilStatusJson:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-cd34", ["king", "claude", "codex"], "council")
-            set_current_thread(base, BRANCH, "council-cd34")
-            add_message(base, BRANCH, "council-cd34", from_="king", to="all", body="Question?")
-            add_message(base, BRANCH, "council-cd34", from_="claude", to="king", body="Answer")
+            create_thread(base, "council-cd34", ["king", "claude", "codex"], "council")
+            set_current_thread(base, "council-cd34")
+            add_message(thread_dir(base, "council-cd34"), from_="king", to="all", body="Question?")
+            add_message(thread_dir(base, "council-cd34"), from_="claude", to="king", body="Answer")
 
             result = runner.invoke(council_app, ["status", "--json", "council-cd34"])
 
@@ -1973,9 +1930,9 @@ class TestCouncilStatusJson:
             base = Path.cwd()
             setup_project(base)
 
-            create_thread(base, BRANCH, "council-ef56", ["king", "claude"], "council")
-            add_message(base, BRANCH, "council-ef56", from_="king", to="all", body="Q1")
-            add_message(base, BRANCH, "council-ef56", from_="claude", to="king", body="A1")
+            create_thread(base, "council-ef56", ["king", "claude"], "council")
+            add_message(thread_dir(base, "council-ef56"), from_="king", to="all", body="Q1")
+            add_message(thread_dir(base, "council-ef56"), from_="claude", to="king", body="A1")
 
             result = runner.invoke(council_app, ["status", "--all", "--json"])
 
@@ -1995,3 +1952,59 @@ class TestCouncilStatusJson:
             assert result.exit_code == 0
             data = json.loads(result.output)
             assert data == []
+
+
+def test_retry_never_falls_back_to_another_hand() -> None:
+    from kingdom.thread import add_message, create_thread
+
+    with runner.isolated_filesystem():
+        base = Path.cwd()
+        setup_project(base)
+        create_thread(base, "council-other", ["king", "codex"], "council")
+        add_message(thread_dir(base, "council-other"), from_="king", to="codex", body="Private question")
+        with patch.object(Council, "query_to_thread") as query:
+            for pointer in [None, "council-gone", "council-oth"]:
+                set_current_thread(base, pointer)
+                result = runner.invoke(council_app, ["retry"])
+                assert result.exit_code == 1 and "kd council retry <id>" in result.output
+            query.assert_not_called()
+            assert runner.invoke(council_app, ["retry", "council-other"]).exit_code == 0
+            query.assert_called_once()
+
+
+def test_targeted_followup_completes_for_status_and_watch() -> None:
+    with runner.isolated_filesystem():
+        base = Path.cwd()
+        setup_project(base)
+        with mock_council_query_to_thread(make_responses("claude", "codex")):
+            assert runner.invoke(council_app, ["ask", "First"]).exit_code == 0
+        with patch("kingdom.council.base.CouncilMember.query", return_value=make_responses("codex")["codex"]):
+            assert runner.invoke(council_app, ["ask", "--continue", "--to", "codex", "Second"]).exit_code == 0
+        status = runner.invoke(council_app, ["status"])
+        assert "complete" in status.output and "claude" not in status.output
+        watch = runner.invoke(council_app, ["watch", "--timeout", "1"])
+        assert "All members have responded" in watch.output and "claude" not in watch.output
+
+
+def test_existing_reviews_use_ticket_or_branch_in_lists_and_suggestions() -> None:
+    from kingdom.council.review import build_review_prompt
+    from kingdom.thread import add_message, create_thread
+
+    with runner.isolated_filesystem():
+        base = Path.cwd()
+        setup_project(base)
+        for name, title in [("a", "Fix search"), ("b", "")]:
+            tid = f"council-{name}"
+            create_thread(base, tid, ["king", "codex"], "council", phase="review")
+            prompt = build_review_prompt(
+                changed_files="index.py", ticket_title=title, branch="work/index", base_branch="main"
+            )
+            add_message(thread_dir(base, tid), from_="king", to="all", body=prompt)
+        for flags in ([], ["--all"], ["--json"], ["--all", "--json"]):
+            result = runner.invoke(council_app, ["list", *flags])
+            assert result.exit_code == 0, result.output
+            assert "Fix search" in result.output and "work/index" in result.output
+            assert "Code Review Request" not in result.output
+        result = runner.invoke(council_app, ["retry", "council"])
+        assert result.exit_code == 1
+        assert "Fix search" in result.output and "work/index" in result.output

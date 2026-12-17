@@ -8,15 +8,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli.ticket import format_ticket_summary, ticket_app
-from kingdom.state import (
-    backlog_root,
-    branch_root,
-    ensure_branch_layout,
-    resolve_execution_context,
-)
+from kingdom.state import backlog_root, branch_root, resolve_execution_context
 from kingdom.ticket import Ticket, write_ticket
 
 runner = CliRunner()
@@ -54,7 +50,7 @@ class TestTicketList:
         assert "Open ticket" in result.output
         assert "Closed ticket" in result.output
 
-    def test_list_all_hides_closed_by_default(self, cli_project: Path) -> None:
+    def test_list_all_includes_closed(self, cli_project: Path) -> None:
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
 
         open_ticket = Ticket(id="aaaa", status="open", title="Open ticket", body="", created=datetime.now(UTC))
@@ -67,7 +63,7 @@ class TestTicketList:
         assert result.exit_code == 0
         # Rich table may wrap long titles; check ticket IDs instead
         assert "aaaa" in result.output
-        assert "bbbb" not in result.output
+        assert "bbbb" in result.output
 
     def test_list_status_filter_open(self, cli_project: Path) -> None:
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
@@ -244,9 +240,8 @@ class TestTicketList:
 
         assert result.exit_code == 0
         assert "1 open" in result.output
-        # Closed tickets are hidden by default, so summary should not include them
-        assert "1 closed" not in result.output
-        assert "1 total" in result.output
+        assert "1 closed" in result.output
+        assert "2 total" in result.output
 
     def test_list_no_tickets_shows_no_summary(self, cli_project: Path) -> None:
         result = runner.invoke(ticket_app, ["list"])
@@ -302,8 +297,7 @@ class TestTicketListClosedCount:
         result = runner.invoke(ticket_app, ["list", "--all"])
 
         assert result.exit_code == 0
-        assert "No open tickets (1 closed)" in result.output
-        assert "--closed" in result.output
+        assert "1 closed" in result.output
 
     def test_only_closed_in_backlog(self, cli_project: Path) -> None:
         backlog_dir = backlog_root(cli_project) / "tickets"
@@ -315,8 +309,7 @@ class TestTicketListClosedCount:
         result = runner.invoke(ticket_app, ["list", "--backlog"])
 
         assert result.exit_code == 0
-        assert "No open backlog tickets (1 closed)" in result.output
-        assert "--closed" in result.output
+        assert "No backlog tickets" in result.output
 
     def test_closed_flag_shows_closed_tickets_directly(self, cli_project: Path) -> None:
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
@@ -381,7 +374,7 @@ class TestTicketListRecentlyClosed:
         result = runner.invoke(ticket_app, ["list", "--recently-closed"])
 
         assert result.exit_code == 0, result.output
-        assert "No recently closed tickets found on this branch." in result.output
+        assert "No recently closed tickets found." in result.output
         assert "No tickets found. Create one" not in result.output
 
     def test_recently_closed_orders_by_closed_at(self, cli_project: Path) -> None:
@@ -465,30 +458,11 @@ class TestTicketListRecentlyClosed:
         assert "arch" in result.output
         assert "archive:backlog" in result.output
 
-    def test_recently_closed_backlog_json_labels_archived_backlog(self, cli_project: Path) -> None:
-        archive_dir = cli_project / ".kd" / "archive" / "backlog" / "tickets"
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        write_ticket(
-            Ticket(
-                id="arch",
-                status="closed",
-                title="Archived backlog close",
-                body="",
-                created=datetime(2026, 1, 1, tzinfo=UTC),
-                closed_at=datetime(2026, 1, 5, tzinfo=UTC),
-            ),
-            archive_dir / "arch.md",
-        )
+    def test_recently_closed_backlog_rejected(self, cli_project: Path) -> None:
+        result = runner.invoke(ticket_app, ["ls", "--recently-closed", "--backlog"])
+        assert result.exit_code == 1
+        assert "--backlog cannot" in result.output
 
-        result = runner.invoke(ticket_app, ["list", "--backlog", "--recently-closed", "--json"])
-
-        assert result.exit_code == 0, result.output
-        data = json.loads(result.output)
-        assert data[0]["id"] == "arch"
-        assert data[0]["location"] == "archive:backlog"
-
-
-class TestTicketListResolution:
     def test_resolution_filter_includes_only_matching_closed_tickets(self, cli_project: Path) -> None:
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
         write_ticket(
@@ -772,8 +746,8 @@ class TestTicketListTable:
         assert result.exit_code == 0
         assert "P1" in result.output
 
-    def test_table_shows_assignee(self, cli_project: Path) -> None:
-        """Assignee should be visible when set."""
+    def test_table_ignores_legacy_assignee(self, cli_project: Path) -> None:
+        """Historical metadata does not indicate activity."""
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
 
         ticket = Ticket(
@@ -784,9 +758,9 @@ class TestTicketListTable:
         result = runner.invoke(ticket_app, ["list"])
 
         assert result.exit_code == 0
-        assert "@alice" in result.output
+        assert "@alice" not in result.output
 
-    def test_table_shows_context_assignee_after_start(self, cli_project: Path) -> None:
+    def test_start_does_not_set_assignee(self, cli_project: Path) -> None:
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
         ticket = Ticket(id="hand", status="open", title="Hand ticket", body="", created=datetime.now(UTC))
         write_ticket(ticket, tickets_dir / "hand.md")
@@ -801,7 +775,7 @@ class TestTicketListTable:
         assert context is not None
         assert "hand" in result.output
         host, digest = context.context_id.split(":", 1)
-        assert f"@{host}:{digest[:8]}" in result.output
+        assert f"@{host}:{digest[:8]}" not in result.output
         assert context.context_id not in result.output
 
     def test_table_shows_deps(self, cli_project: Path) -> None:
@@ -1203,7 +1177,7 @@ class TestNoResultsMessages:
 
         assert result.exit_code == 0
         assert "aaaa" in result.output
-        assert "bbbb" in result.output
+        assert "bbbb" not in result.output
 
     def test_ready_excludes_blocked_tickets(self, cli_project: Path) -> None:
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
@@ -1223,7 +1197,7 @@ class TestNoResultsMessages:
         result = runner.invoke(ticket_app, ["show", "--all"])
 
         assert result.exit_code == 0
-        assert "No tickets on this branch" in result.output
+        assert "No selected tickets" in result.output
         assert "kd tk create" in result.output
 
 

@@ -34,10 +34,11 @@ Rules
 
 When working with Python, invoke the relevant /astral:<skill> for uv and ruff to ensure best practices are followed.
 
-## Workflow
+## Tickets
 
-Run `uv run kd status --check` before creating or merging a PR. It verifies that
-all workspace tickets have terminal, valid resolutions without mutating state.
+Use `uv run kd status` for the project overview and `uv run kd tk find <id>`
+for the authoritative Markdown path. Linked worktrees share the main
+checkout's tickets. Review any tracked ticket edits there separately.
 
 ## Skills
 

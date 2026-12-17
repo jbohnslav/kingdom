@@ -1,6 +1,7 @@
 """Tests for ThinkingPanel persistence in ChatApp."""
 
-from unittest.mock import MagicMock, Mock
+from pathlib import Path
+from unittest.mock import MagicMock
 
 from kingdom.tui.app import ChatApp
 from kingdom.tui.poll import NewMessage
@@ -10,7 +11,7 @@ from kingdom.tui.widgets import MessagePanel, StreamingPanel, ThinkingPanel
 class TestThinkingPersistence:
     def test_handle_new_message_replaces_thinking_panel(self) -> None:
         """handle_new_message should remove old ThinkingPanel and mount a new one with sequence id."""
-        app = ChatApp(base=Mock(), branch="main", thread_id="t1")
+        app = ChatApp(base=Path("/tmp"), thread_id="t1")
         app.thinking_visibility = "auto"
 
         log = MagicMock()
@@ -56,7 +57,7 @@ class TestThinkingPersistence:
 
     def test_handle_new_message_mounts_at_end_if_no_streaming(self) -> None:
         """If only ThinkingPanel exists (no streaming), mount MessagePanel at end."""
-        app = ChatApp(base=Mock(), branch="main", thread_id="t1")
+        app = ChatApp(base=Path("/tmp"), thread_id="t1")
         app.thinking_visibility = "auto"
 
         log = MagicMock()
@@ -95,7 +96,7 @@ class TestThinkingPersistence:
         Uses a real ThinkingPanel with a patched remove() to verify no ValueError
         is raised from attempting to set .id after mount.
         """
-        app = ChatApp(base=Mock(), branch="main", thread_id="t1")
+        app = ChatApp(base=Path("/tmp"), thread_id="t1")
         app.thinking_visibility = "auto"
 
         log = MagicMock()
@@ -130,7 +131,7 @@ class TestThinkingPersistence:
 
     def test_handle_new_message_respects_visibility_hide(self) -> None:
         """If visibility is hide, ThinkingPanel shouldn't exist anyway, but logic holds."""
-        app = ChatApp(base=Mock(), branch="main", thread_id="t1")
+        app = ChatApp(base=Path("/tmp"), thread_id="t1")
         app.thinking_visibility = "hide"
 
         log = MagicMock()
@@ -157,7 +158,7 @@ class TestThinkingPersistence:
 
     def test_handle_new_message_respects_visibility_show(self) -> None:
         """If visibility is show, do NOT collapse the new ThinkingPanel."""
-        app = ChatApp(base=Mock(), branch="main", thread_id="t1")
+        app = ChatApp(base=Path("/tmp"), thread_id="t1")
         app.thinking_visibility = "show"
 
         log = MagicMock()

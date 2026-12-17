@@ -28,7 +28,6 @@ from kingdom.tui.widgets import ErrorPanel, MessagePanel, StreamingPanel, Thinki
 
 pytestmark = pytest.mark.textual_integration
 
-BRANCH = "test/integration"
 MEMBERS = ["king", "claude", "codex"]
 
 
@@ -135,7 +134,7 @@ def make_fake_council(member_names: list[str], **member_kwargs) -> Council:
 def thread_id(project: Path) -> str:
     """Create a council thread with claude + codex members."""
     tid = "council-inttest"
-    create_thread(project, BRANCH, tid, MEMBERS, "council")
+    create_thread(project, tid, MEMBERS, "council")
     return tid
 
 
@@ -147,7 +146,7 @@ def fake_council() -> Council:
 
 def make_app(project: Path, thread_id: str) -> ChatApp:
     """Build a ChatApp pointed at the test project."""
-    return ChatApp(base=project, branch=BRANCH, thread_id=thread_id)
+    return ChatApp(base=project, thread_id=thread_id)
 
 
 # ---------------------------------------------------------------------------
@@ -175,9 +174,9 @@ class TestAppBoot:
 
     async def test_existing_history_renders(self, project, thread_id, fake_council) -> None:
         # Pre-populate some messages
-        add_message(project, BRANCH, thread_id, from_="king", to="all", body="Hello council")
-        add_message(project, BRANCH, thread_id, from_="claude", to="king", body="Hi from Claude")
-        add_message(project, BRANCH, thread_id, from_="codex", to="king", body="Hi from Codex")
+        add_message(thread_dir(project, thread_id), from_="king", to="all", body="Hello council")
+        add_message(thread_dir(project, thread_id), from_="claude", to="king", body="Hi from Claude")
+        add_message(thread_dir(project, thread_id), from_="codex", to="king", body="Hi from Codex")
 
         app = make_app(project, thread_id)
         with patch.object(Council, "create", return_value=fake_council):
@@ -194,7 +193,7 @@ class TestAppBoot:
         """Message bodies with markdown should use Textual's native Markdown widget."""
         from textual.widgets import Markdown as TextualMarkdown
 
-        add_message(project, BRANCH, thread_id, from_="claude", to="king", body="This is **bold** and `code`")
+        add_message(thread_dir(project, thread_id), from_="claude", to="king", body="This is **bold** and `code`")
 
         app = make_app(project, thread_id)
         with patch.object(Council, "create", return_value=fake_council):
@@ -348,7 +347,7 @@ class TestSendLifecycle:
 
                 await wait_until(
                     pilot,
-                    lambda: len(list_messages(project, BRANCH, thread_id)) == 9,
+                    lambda: len(list_messages(thread_dir(project, thread_id))) == 9,
                     timeout=5.0,
                 )
                 await pilot.pause(delay=0.2)
@@ -360,7 +359,7 @@ class TestSendLifecycle:
                     "Final follow-up",
                 ]
 
-        messages = list_messages(project, BRANCH, thread_id)
+        messages = list_messages(thread_dir(project, thread_id))
         assert messages[0].body == "First question"
         assert messages[3].body == "Queued follow-up"
         assert messages[6].body == "Final follow-up"
@@ -381,7 +380,7 @@ class TestSendLifecycle:
     async def test_pending_follow_ups_resume_after_restart(self, project, thread_id) -> None:
         first_app = make_app(project, thread_id)
         first_council = make_fake_council(["claude", "codex"])
-        pending_path = thread_dir(project, BRANCH, thread_id) / ".pending-messages.json"
+        pending_path = thread_dir(project, thread_id) / ".pending-messages.json"
 
         with patch.object(Council, "create", return_value=first_council):
             async with first_app.run_test(size=(120, 40)) as pilot:
@@ -405,7 +404,7 @@ class TestSendLifecycle:
             async with resumed_app.run_test(size=(120, 40)) as pilot:
                 await wait_until(
                     pilot,
-                    lambda: len(list_messages(project, BRANCH, thread_id)) == 6,
+                    lambda: len(list_messages(thread_dir(project, thread_id))) == 6,
                     timeout=5.0,
                 )
                 await pilot.pause(delay=0.2)
@@ -417,7 +416,7 @@ class TestSendLifecycle:
                     "Second after restart",
                 ]
 
-        messages = list_messages(project, BRANCH, thread_id)
+        messages = list_messages(thread_dir(project, thread_id))
         assert [messages[0].body, messages[3].body] == ["Queued before restart", "Second after restart"]
         assert not pending_path.exists()
         for member in resumed_council.members:
@@ -428,7 +427,7 @@ class TestSendLifecycle:
     async def test_restart_reconciles_already_persisted_pending_message(self, project, thread_id) -> None:
         first_app = make_app(project, thread_id)
         first_council = make_fake_council(["claude", "codex"])
-        pending_path = thread_dir(project, BRANCH, thread_id) / ".pending-messages.json"
+        pending_path = thread_dir(project, thread_id) / ".pending-messages.json"
 
         with patch.object(Council, "create", return_value=first_council):
             async with first_app.run_test(size=(120, 40)) as pilot:
@@ -441,9 +440,7 @@ class TestSendLifecycle:
         pending = json.loads(pending_path.read_text(encoding="utf-8"))
         delivery_id = pending["deliveries"][0]["id"]
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="king",
             to="all",
             body="Persisted before crash",
@@ -456,11 +453,11 @@ class TestSendLifecycle:
             async with resumed_app.run_test(size=(120, 40)) as pilot:
                 await wait_until(
                     pilot,
-                    lambda: len(list_messages(project, BRANCH, thread_id)) == 3,
+                    lambda: len(list_messages(thread_dir(project, thread_id))) == 3,
                     timeout=5.0,
                 )
 
-                messages = list_messages(project, BRANCH, thread_id)
+                messages = list_messages(thread_dir(project, thread_id))
                 assert len(messages) == 3
                 assert messages[0].delivery_id == delivery_id
                 assert all(len(member.prompts) == 1 for member in resumed_council.members)
@@ -469,7 +466,7 @@ class TestSendLifecycle:
     async def test_restart_resumes_only_unfinished_delivery_targets(self, project, thread_id) -> None:
         first_app = make_app(project, thread_id)
         first_council = make_fake_council(["claude", "codex"])
-        pending_path = thread_dir(project, BRANCH, thread_id) / ".pending-messages.json"
+        pending_path = thread_dir(project, thread_id) / ".pending-messages.json"
 
         with patch.object(Council, "create", return_value=first_council):
             async with first_app.run_test(size=(120, 40)) as pilot:
@@ -485,15 +482,13 @@ class TestSendLifecycle:
         delivery["first_exchange"] = True
         pending_path.write_text(json.dumps(pending), encoding="utf-8")
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="king",
             to="all",
             body=delivery["body"],
             delivery_id=delivery["id"],
         )
-        add_message(project, BRANCH, thread_id, from_="claude", to="king", body="Completed before crash")
+        add_message(thread_dir(project, thread_id), from_="claude", to="king", body="Completed before crash")
 
         resumed_council = make_fake_council(["claude", "codex"])
         resumed_app = make_app(project, thread_id)
@@ -501,14 +496,14 @@ class TestSendLifecycle:
             async with resumed_app.run_test(size=(120, 40)) as pilot:
                 await wait_until(pilot, lambda: not pending_path.exists(), timeout=5.0)
 
-        messages = list_messages(project, BRANCH, thread_id)
+        messages = list_messages(thread_dir(project, thread_id))
         assert [message.from_ for message in messages] == ["king", "claude", "codex"]
         assert len(resumed_council.get_member("claude").prompts) == 0
         assert len(resumed_council.get_member("codex").prompts) == 1
 
     async def test_restart_reconciles_response_persisted_before_completion(self, project, thread_id) -> None:
         delivery_id = "response-before-completion"
-        pending_path = thread_dir(project, BRANCH, thread_id) / ".pending-messages.json"
+        pending_path = thread_dir(project, thread_id) / ".pending-messages.json"
         pending_path.write_text(
             json.dumps(
                 {
@@ -527,18 +522,14 @@ class TestSendLifecycle:
             encoding="utf-8",
         )
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="king",
             to="claude",
             body="Do not query Claude twice",
             delivery_id=delivery_id,
         )
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="claude",
             to="king",
             body="Already completed",
@@ -551,7 +542,7 @@ class TestSendLifecycle:
             async with resumed_app.run_test(size=(120, 40)) as pilot:
                 await wait_until(pilot, lambda: not pending_path.exists(), timeout=5.0)
 
-        assert len(list_messages(project, BRANCH, thread_id)) == 2
+        assert len(list_messages(thread_dir(project, thread_id))) == 2
         assert len(resumed_council.get_member("claude").prompts) == 0
 
     async def test_round_robin_restart_resumes_the_unfinished_occurrence(self, project, thread_id) -> None:
@@ -562,7 +553,7 @@ class TestSendLifecycle:
         )
         first_app = make_app(project, thread_id)
         first_council = make_fake_council(["claude", "codex"])
-        pending_path = thread_dir(project, BRANCH, thread_id) / ".pending-messages.json"
+        pending_path = thread_dir(project, thread_id) / ".pending-messages.json"
 
         with patch.object(Council, "create", return_value=first_council):
             async with first_app.run_test(size=(120, 40)) as pilot:
@@ -578,17 +569,15 @@ class TestSendLifecycle:
         delivery["first_exchange"] = False
         pending_path.write_text(json.dumps(pending), encoding="utf-8")
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="king",
             to="all",
             body=delivery["body"],
             delivery_id=delivery["id"],
         )
-        add_message(project, BRANCH, thread_id, from_="claude", to="king", body="Initial Claude response")
-        add_message(project, BRANCH, thread_id, from_="codex", to="king", body="Initial Codex response")
-        add_message(project, BRANCH, thread_id, from_="claude", to="king", body="Claude auto-round response")
+        add_message(thread_dir(project, thread_id), from_="claude", to="king", body="Initial Claude response")
+        add_message(thread_dir(project, thread_id), from_="codex", to="king", body="Initial Codex response")
+        add_message(thread_dir(project, thread_id), from_="claude", to="king", body="Claude auto-round response")
 
         resumed_council = make_fake_council(["claude", "codex"])
         resumed_app = make_app(project, thread_id)
@@ -596,7 +585,7 @@ class TestSendLifecycle:
             async with resumed_app.run_test(size=(120, 40)) as pilot:
                 await wait_until(pilot, lambda: not pending_path.exists(), timeout=5.0)
 
-        assert len(list_messages(project, BRANCH, thread_id)) == 5
+        assert len(list_messages(thread_dir(project, thread_id))) == 5
         assert len(resumed_council.get_member("claude").prompts) == 0
         assert len(resumed_council.get_member("codex").prompts) == 1
 
@@ -609,7 +598,7 @@ class TestSendLifecycle:
             encoding="utf-8",
         )
         delivery_id = f"muted-restart-{mode}"
-        pending_path = thread_dir(project, BRANCH, thread_id) / ".pending-messages.json"
+        pending_path = thread_dir(project, thread_id) / ".pending-messages.json"
         pending_path.write_text(
             json.dumps(
                 {
@@ -628,9 +617,7 @@ class TestSendLifecycle:
             encoding="utf-8",
         )
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="king",
             to="all",
             body="Resume without the muted member",
@@ -670,7 +657,7 @@ class TestSendLifecycle:
             encoding="utf-8",
         )
         delivery_id = f"schedule-{saved_mode}-{saved_rounds}"
-        pending_path = thread_dir(project, BRANCH, thread_id) / ".pending-messages.json"
+        pending_path = thread_dir(project, thread_id) / ".pending-messages.json"
         pending_path.write_text(
             json.dumps(
                 {
@@ -691,9 +678,7 @@ class TestSendLifecycle:
             encoding="utf-8",
         )
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="king",
             to="all",
             body="Resume the original schedule",
@@ -722,7 +707,7 @@ class TestStreamLifecycle:
 
         with patch.object(Council, "create", return_value=fake_council):
             async with app.run_test(size=(120, 40)) as pilot:
-                tdir = thread_dir(project, BRANCH, thread_id)
+                tdir = thread_dir(project, thread_id)
 
                 input_area = app.query_one("#input-area", InputArea)
                 input_area.insert("Please respond")
@@ -768,7 +753,7 @@ class TestErrorLifecycle:
         app = make_app(project, thread_id)
         with patch.object(Council, "create", return_value=error_council):
             async with app.run_test(size=(120, 40)) as pilot:
-                tdir = thread_dir(project, BRANCH, thread_id)
+                tdir = thread_dir(project, thread_id)
 
                 input_area = app.query_one("#input-area", InputArea)
                 input_area.insert("Error test")
@@ -809,7 +794,7 @@ class TestExternalUpdates:
                 await pilot.pause(delay=0.2)
 
                 # External process writes a message
-                add_message(project, BRANCH, thread_id, from_="king", to="all", body="External msg")
+                add_message(thread_dir(project, thread_id), from_="king", to="all", body="External msg")
 
                 # Poll to pick it up
                 app.poll_updates()
@@ -1005,12 +990,12 @@ class TestAutoTurn:
         with patch.object(Council, "create", return_value=council):
             async with app.run_test(size=(120, 40)) as pilot:
                 app.chat_mode = "round_robin"
-                tdir = thread_dir(project, BRANCH, thread_id)
+                tdir = thread_dir(project, thread_id)
 
                 # First exchange — seed king + member messages
-                add_message(project, BRANCH, thread_id, from_="king", to="all", body="Initial question")
-                add_message(project, BRANCH, thread_id, from_="claude", to="king", body="Claude initial")
-                add_message(project, BRANCH, thread_id, from_="codex", to="king", body="Codex initial")
+                add_message(thread_dir(project, thread_id), from_="king", to="all", body="Initial question")
+                add_message(thread_dir(project, thread_id), from_="claude", to="king", body="Claude initial")
+                add_message(thread_dir(project, thread_id), from_="codex", to="king", body="Codex initial")
 
                 # Reload history so poller knows about them
                 app.load_history()
@@ -1053,12 +1038,10 @@ class TestInterruptedLabel:
     async def test_interrupted_partial_labeled_in_history(self, project, thread_id, fake_council) -> None:
         """Interrupted messages with partial text should show the interrupted marker on replay."""
         # Pre-populate a normal message and an interrupted message
-        add_message(project, BRANCH, thread_id, from_="king", to="all", body="Ask something")
-        add_message(project, BRANCH, thread_id, from_="claude", to="king", body="Normal complete response")
+        add_message(thread_dir(project, thread_id), from_="king", to="all", body="Ask something")
+        add_message(thread_dir(project, thread_id), from_="claude", to="king", body="Normal complete response")
         add_message(
-            project,
-            BRANCH,
-            thread_id,
+            thread_dir(project, thread_id),
             from_="codex",
             to="king",
             body="Partial answer\n\n*[Interrupted — response may be incomplete]*",
@@ -1082,7 +1065,7 @@ class TestInterruptedLabel:
 
     async def test_normal_response_not_labeled(self, project, thread_id, fake_council) -> None:
         """Normal completed responses should not contain interrupted markers."""
-        add_message(project, BRANCH, thread_id, from_="claude", to="king", body="Complete response")
+        add_message(thread_dir(project, thread_id), from_="claude", to="king", body="Complete response")
 
         app = make_app(project, thread_id)
         with patch.object(Council, "create", return_value=fake_council):
@@ -1115,7 +1098,7 @@ class TestThreadIsolation:
                 input_area.insert("Test isolation")
                 await pilot.press("enter")
 
-                tdir = thread_dir(project, BRANCH, thread_id)
+                tdir = thread_dir(project, thread_id)
                 await wait_until(
                     pilot,
                     lambda: len(list(tdir.glob("*-claude.md"))) >= 1,
@@ -1148,7 +1131,7 @@ class TestSpeakerLabelSanitization:
                 input_area.insert("Test sanitization")
                 await pilot.press("enter")
 
-                tdir = thread_dir(project, BRANCH, thread_id)
+                tdir = thread_dir(project, thread_id)
                 await wait_until(
                     pilot,
                     lambda: len(list(tdir.glob("*-claude.md"))) >= 1,
@@ -1402,7 +1385,7 @@ async def test_live_poll_renders_explicit_status(project, thread_id, fake_counci
     app = make_app(project, thread_id)
     with patch.object(Council, "create", return_value=fake_council):
         async with app.run_test(size=(120, 40)) as pilot:
-            message = add_message(project, BRANCH, thread_id, from_="claude", to="king", body=body, status=status)
+            message = add_message(thread_dir(project, thread_id), from_="claude", to="king", body=body, status=status)
             app.poll_updates()
             await pilot.pause()
             panel = app.query_one(f"#msg-{message.sequence}")

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
@@ -14,7 +13,7 @@ from typing import Literal
 
 import typer
 
-from kingdom.state import find_project_root
+from kingdom.state import find_project_root, project_checkout
 from kingdom.ticket import AmbiguousTicketMatch, TicketMatch, find_ticket
 
 from .display import print_error
@@ -49,7 +48,6 @@ def resolve_ticket_or_exit(
     ticket_id: str,
     *,
     not_found_label: str = "Ticket not found",
-    branch: str | None = None,
 ) -> TicketMatch:
     """Find a ticket by ID or exit with a clear error.
 
@@ -57,7 +55,7 @@ def resolve_ticket_or_exit(
     error messages and exit code 1.
     """
     try:
-        result = find_ticket(base, ticket_id, branch=branch)
+        result = find_ticket(base, ticket_id)
     except AmbiguousTicketMatch as e:
         print_error(f"{e}")
         raise typer.Exit(code=1) from None
@@ -67,43 +65,13 @@ def resolve_ticket_or_exit(
     return result
 
 
-def peasant_session_name(ticket_id: str) -> str:
-    """Return the canonical session name for a peasant working on *ticket_id*."""
-    return f"peasant-{ticket_id}"
-
-
-def peasant_thread_id(ticket_id: str) -> str:
-    """Return the canonical thread ID for a peasant work thread."""
-    return f"{ticket_id}-work"
-
-
-def is_process_alive(pid: int) -> bool:
-    """Check whether a process with the given PID is still running."""
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
-
-
-def require_project_root() -> Path:
+def require_project_root(*, allow_uninitialized: bool = False) -> Path:
     """Find the project root or exit with a clear error."""
     try:
-        return find_project_root()
+        return project_checkout() if allow_uninitialized else find_project_root()
     except ValueError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from None
-
-
-def is_git_repo(base: Path) -> bool:
-    """Check if base is inside a git repository."""
-    result = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-        cwd=base,
-    )
-    return result.returncode == 0
 
 
 def skill_targets(home: Path) -> list[SkillTarget]:
@@ -295,7 +263,7 @@ def install_skill_target(target: Path, files: dict[str, bytes]) -> tuple[SkillTa
     return "updated", "managed files refreshed"
 
 
-def install_skill() -> SkillInstallStatus:
+def install_skill(*, missing_only: bool = False) -> SkillInstallStatus:
     """Install the bundled kingdom skill to supported local agent skill dirs.
 
     Copies SKILL.md and reference files from the package into Claude, and into
@@ -316,6 +284,8 @@ def install_skill() -> SkillInstallStatus:
         failed_targets = 0
 
         for target in targets:
+            if missing_only and (not target.enabled or target.path.exists() or target.path.is_symlink()):
+                continue
             if not target.enabled:
                 typer.echo(f"  {target.host}: skipped — {target.note}")
                 continue

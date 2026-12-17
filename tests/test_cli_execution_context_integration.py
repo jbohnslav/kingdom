@@ -8,18 +8,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli import app
 from kingdom.cli.ticket import ticket_app
-from kingdom.state import (
-    branch_root,
-    ensure_branch_layout,
-    execution_context_path,
-    resolve_execution_context,
-    set_current_run,
-    write_json,
-)
+from kingdom.state import branch_root, execution_context_path, resolve_execution_context, write_json
 from kingdom.ticket import Ticket, read_ticket, write_ticket
 
 runner = CliRunner()
@@ -29,7 +23,6 @@ BRANCH = "feature/concurrent-contexts"
 
 def setup_project(base: Path, ticket_ids: list[str]) -> Path:
     ensure_branch_layout(base, BRANCH)
-    set_current_run(base, BRANCH)
     tickets_dir = branch_root(base, BRANCH) / "tickets"
     for ticket_id in ticket_ids:
         write_ticket(
@@ -128,7 +121,7 @@ def test_reused_terminal_switches_only_its_own_binding() -> None:
         assert second.exit_code == 0, second.output
         assert current.output.strip() == "next"
         assert read_ticket(tickets_dir / "old1.md").assignee is None
-        assert (read_ticket(tickets_dir / "next.md").assignee or "").startswith("terminal:")
+        assert read_ticket(tickets_dir / "next.md").assignee is None
 
 
 def test_pruned_stale_terminal_binding_cannot_resurrect() -> None:
@@ -150,10 +143,48 @@ def test_pruned_stale_terminal_binding_cannot_resurrect() -> None:
 
         prune_result = runner.invoke(app, ["status", "--prune-stale", "--stale-hours", "24"])
         assert prune_result.exit_code == 0, prune_result.output
-        assert "Pruned 1 stale execution context" in prune_result.output
+        assert "Pruned 1 stale session" in prune_result.output
         assert not context_path.exists()
         assert read_ticket(tickets_dir / "stale.md").status == "in_progress"
 
         with patch.dict(os.environ, environment, clear=True):
             current = runner.invoke(ticket_app, ["current", "--id"])
         assert current.exit_code == 1
+
+
+def test_codex_children_using_parent_thread_keep_independent_focus() -> None:
+    with runner.isolated_filesystem(), patch.dict(os.environ, {"CODEX_THREAD_ID": "parent"}, clear=True):
+        base = Path.cwd()
+        setup_project(base, ["root", "left", "right"])
+
+        def hook(event: str, child: str, **fields: str) -> None:
+            payload = dict(hook_event_name=event, session_id="parent", cwd=str(base), agent_id=child, **fields)
+            result = runner.invoke(app, ["hook", "run", "--host", "codex"], input=json.dumps(payload))
+            assert result.exit_code == 0 and "diagnostic" not in result.output, result.output
+
+        def kd(*args: str, call: str = "parent-call") -> str:
+            result = runner.invoke(app, args, env={"CODEX_TOOL_CALL_ID": call})
+            assert result.exit_code == 0, result.output
+            return result.output.strip()
+
+        kd("tk", "start", "root")
+        for name in ("left", "right"):
+            hook("SubagentStart", name, agent_type="worker")
+            hook("PreToolUse", name, tool_use_id=f"call-{name}", tool_name="Bash")
+
+        for name in ("right", "left"):
+            assert kd("tk", "current", "--id", call=f"call-{name}") == "root"
+            kd("tk", "start", name, call=f"call-{name}")
+        assert kd("tk", "current", "--id") == "root"
+        contexts = {c["ticket_id"]: c for c in json.loads(kd("status", "--json"))["contexts"]}
+        assert set(contexts) == {"root", "left", "right"}
+        for name in ("left", "right"):
+            assert contexts[name]["parent_agent_id"] == contexts["root"]["context_id"]
+            assert contexts[name]["role"] == "subagent"
+            assert kd("tk", "current", "--id", call=f"call-{name}") == name
+            hook("PostToolUse", name, tool_use_id=f"call-{name}", tool_name="Bash")
+            hook("SubagentStop", name)
+
+        assert not list((base / ".kd/runtime").glob("codex-call-*.json"))
+        assert kd("tk", "current", "--id") == "root"
+        assert [c["ticket_id"] for c in json.loads(kd("status", "--json"))["contexts"]] == ["root"]

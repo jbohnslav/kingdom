@@ -20,27 +20,25 @@ from kingdom.thread import (
     threads_root,
 )
 
-BRANCH = "feature/test-branch"
-
 
 class TestPathHelpers:
     def test_threads_root(self, project: Path) -> None:
-        root = threads_root(project, BRANCH)
-        assert root == project / ".kd" / "branches" / "feature-test-branch" / "threads"
+        root = threads_root(project)
+        assert root == project / ".kd" / "threads"
 
     def test_thread_dir_normalizes_id(self, project: Path) -> None:
-        d = thread_dir(project, BRANCH, "Council/Caching Debate")
+        d = thread_dir(project, "Council/Caching Debate")
         assert d.name == "council-caching-debate"
 
     def test_thread_dir_idempotent(self, project: Path) -> None:
-        d1 = thread_dir(project, BRANCH, "my-thread")
-        d2 = thread_dir(project, BRANCH, "My Thread")
+        d1 = thread_dir(project, "my-thread")
+        d2 = thread_dir(project, "My Thread")
         assert d1 == d2
 
 
 class TestCreateThread:
     def test_creates_directory_and_metadata(self, project: Path) -> None:
-        meta = create_thread(project, BRANCH, "council-caching", ["claude", "codex"], "council")
+        meta = create_thread(project, "council-caching", ["claude", "codex"], "council")
 
         assert isinstance(meta, ThreadMeta)
         assert meta.id == "council-caching"
@@ -48,33 +46,33 @@ class TestCreateThread:
         assert meta.pattern == "council"
         assert meta.phase == "council"
 
-        tdir = thread_dir(project, BRANCH, "council-caching")
+        tdir = thread_dir(project, "council-caching")
         assert tdir.is_dir()
         assert (tdir / "thread.json").exists()
 
     def test_normalizes_thread_id(self, project: Path) -> None:
-        meta = create_thread(project, BRANCH, "Council/Caching Debate!", ["claude"], "council")
+        meta = create_thread(project, "Council/Caching Debate!", ["claude"], "council")
         assert meta.id == "council-caching-debate"
 
     def test_duplicate_raises(self, project: Path) -> None:
-        create_thread(project, BRANCH, "my-thread", ["claude"], "direct")
+        create_thread(project, "my-thread", ["claude"], "direct")
         with pytest.raises(FileExistsError):
-            create_thread(project, BRANCH, "my-thread", ["claude"], "direct")
+            create_thread(project, "my-thread", ["claude"], "direct")
 
     def test_duplicate_via_normalization(self, project: Path) -> None:
-        create_thread(project, BRANCH, "My Thread", ["claude"], "direct")
+        create_thread(project, "My Thread", ["claude"], "direct")
         with pytest.raises(FileExistsError):
-            create_thread(project, BRANCH, "my-thread", ["claude"], "direct")
+            create_thread(project, "my-thread", ["claude"], "direct")
 
     def test_review_phase_roundtrips(self, project: Path) -> None:
-        create_thread(project, BRANCH, "review-thread", ["claude"], "council", phase="review")
-        assert get_thread(project, BRANCH, "review-thread").phase == "review"
+        create_thread(project, "review-thread", ["claude"], "council", phase="review")
+        assert get_thread(project, "review-thread").phase == "review"
 
 
 class TestGetThread:
     def test_reads_metadata(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test-thread", ["claude", "codex"], "council")
-        meta = get_thread(project, BRANCH, "test-thread")
+        create_thread(project, "test-thread", ["claude", "codex"], "council")
+        meta = get_thread(project, "test-thread")
 
         assert meta.id == "test-thread"
         assert meta.members == ["claude", "codex"]
@@ -82,38 +80,38 @@ class TestGetThread:
 
     def test_missing_thread_raises(self, project: Path) -> None:
         with pytest.raises(FileNotFoundError):
-            get_thread(project, BRANCH, "nonexistent")
+            get_thread(project, "nonexistent")
 
 
 class TestListThreads:
     def test_empty(self, project: Path) -> None:
-        assert list_threads(project, BRANCH) == []
+        assert list_threads(project) == []
 
     def test_returns_all_threads(self, project: Path) -> None:
-        create_thread(project, BRANCH, "thread-a", ["claude"], "direct")
-        create_thread(project, BRANCH, "thread-b", ["codex"], "council")
+        create_thread(project, "thread-a", ["claude"], "direct")
+        create_thread(project, "thread-b", ["codex"], "council")
 
-        threads = list_threads(project, BRANCH)
+        threads = list_threads(project)
         assert len(threads) == 2
         ids = [t.id for t in threads]
         assert "thread-a" in ids
         assert "thread-b" in ids
 
     def test_ignores_dirs_without_metadata(self, project: Path) -> None:
-        create_thread(project, BRANCH, "valid", ["claude"], "direct")
+        create_thread(project, "valid", ["claude"], "direct")
         # Create a stray directory without thread.json
-        stray = threads_root(project, BRANCH) / "stray-dir"
+        stray = threads_root(project) / "stray-dir"
         stray.mkdir(parents=True)
 
-        threads = list_threads(project, BRANCH)
+        threads = list_threads(project)
         assert len(threads) == 1
         assert threads[0].id == "valid"
 
 
 class TestAddMessage:
     def test_writes_first_message(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king", "claude"], "direct")
-        msg = add_message(project, BRANCH, "test", from_="king", to="claude", body="Hello")
+        create_thread(project, "test", ["king", "claude"], "direct")
+        msg = add_message(thread_dir(project, "test"), from_="king", to="claude", body="Hello")
 
         assert isinstance(msg, Message)
         assert msg.from_ == "king"
@@ -122,38 +120,36 @@ class TestAddMessage:
         assert msg.sequence == 1
 
         # File exists with correct name
-        tdir = thread_dir(project, BRANCH, "test")
+        tdir = thread_dir(project, "test")
         assert (tdir / "0001-king.md").exists()
 
     def test_sequential_numbering(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king", "claude"], "direct")
+        create_thread(project, "test", ["king", "claude"], "direct")
 
-        msg1 = add_message(project, BRANCH, "test", from_="king", to="claude", body="First")
-        msg2 = add_message(project, BRANCH, "test", from_="claude", to="king", body="Second")
-        msg3 = add_message(project, BRANCH, "test", from_="king", to="all", body="Third")
+        msg1 = add_message(thread_dir(project, "test"), from_="king", to="claude", body="First")
+        msg2 = add_message(thread_dir(project, "test"), from_="claude", to="king", body="Second")
+        msg3 = add_message(thread_dir(project, "test"), from_="king", to="all", body="Third")
 
         assert msg1.sequence == 1
         assert msg2.sequence == 2
         assert msg3.sequence == 3
 
-        tdir = thread_dir(project, BRANCH, "test")
+        tdir = thread_dir(project, "test")
         assert (tdir / "0001-king.md").exists()
         assert (tdir / "0002-claude.md").exists()
         assert (tdir / "0003-king.md").exists()
 
     def test_message_frontmatter_format(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king", "claude"], "direct")
+        create_thread(project, "test", ["king", "claude"], "direct")
         add_message(
-            project,
-            BRANCH,
-            "test",
+            thread_dir(project, "test"),
             from_="king",
             to="claude",
             body="Check this out",
             refs=["src/main.py", "tests/test_main.py"],
         )
 
-        tdir = thread_dir(project, BRANCH, "test")
+        tdir = thread_dir(project, "test")
         content = (tdir / "0001-king.md").read_text()
 
         assert content.startswith("---\n")
@@ -165,53 +161,51 @@ class TestAddMessage:
         assert "Check this out" in content
 
     def test_delivery_id_roundtrips(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king", "claude"], "direct")
+        create_thread(project, "test", ["king", "claude"], "direct")
         add_message(
-            project,
-            BRANCH,
-            "test",
+            thread_dir(project, "test"),
             from_="king",
             to="claude",
             body="Queued message",
             delivery_id="delivery-123",
         )
 
-        [message] = list_messages(project, BRANCH, "test")
+        [message] = list_messages(thread_dir(project, "test"))
         assert message.delivery_id == "delivery-123"
 
     def test_missing_thread_raises(self, project: Path) -> None:
         with pytest.raises(FileNotFoundError):
-            add_message(project, BRANCH, "nonexistent", from_="king", to="all", body="Hi")
+            add_message(thread_dir(project, "nonexistent"), from_="king", to="all", body="Hi")
 
     def test_sender_name_normalized_in_filename(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["King Claude"], "direct")
-        add_message(project, BRANCH, "test", from_="King Claude", to="all", body="Hello")
+        create_thread(project, "test", ["King Claude"], "direct")
+        add_message(thread_dir(project, "test"), from_="King Claude", to="all", body="Hello")
 
-        tdir = thread_dir(project, BRANCH, "test")
+        tdir = thread_dir(project, "test")
         assert (tdir / "0001-king-claude.md").exists()
 
     def test_refs_optional(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king"], "direct")
-        msg = add_message(project, BRANCH, "test", from_="king", to="all", body="No refs")
+        create_thread(project, "test", ["king"], "direct")
+        msg = add_message(thread_dir(project, "test"), from_="king", to="all", body="No refs")
         assert msg.refs == []
 
-        tdir = thread_dir(project, BRANCH, "test")
+        tdir = thread_dir(project, "test")
         content = (tdir / "0001-king.md").read_text()
         assert "refs:" not in content
 
 
 class TestListMessages:
     def test_empty_thread(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king"], "direct")
-        assert list_messages(project, BRANCH, "test") == []
+        create_thread(project, "test", ["king"], "direct")
+        assert list_messages(thread_dir(project, "test")) == []
 
     def test_returns_messages_in_order(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "test", from_="king", to="all", body="Question?")
-        add_message(project, BRANCH, "test", from_="claude", to="king", body="Answer A")
-        add_message(project, BRANCH, "test", from_="codex", to="king", body="Answer B")
+        create_thread(project, "test", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "test"), from_="king", to="all", body="Question?")
+        add_message(thread_dir(project, "test"), from_="claude", to="king", body="Answer A")
+        add_message(thread_dir(project, "test"), from_="codex", to="king", body="Answer B")
 
-        msgs = list_messages(project, BRANCH, "test")
+        msgs = list_messages(thread_dir(project, "test"))
         assert len(msgs) == 3
         assert msgs[0].from_ == "king"
         assert msgs[0].sequence == 1
@@ -221,18 +215,16 @@ class TestListMessages:
         assert msgs[2].sequence == 3
 
     def test_roundtrip_preserves_content(self, project: Path) -> None:
-        create_thread(project, BRANCH, "test", ["king", "claude"], "direct")
+        create_thread(project, "test", ["king", "claude"], "direct")
         add_message(
-            project,
-            BRANCH,
-            "test",
+            thread_dir(project, "test"),
             from_="king",
             to="claude",
             body="Multi-line\n\nbody with **markdown**",
             refs=["file.py"],
         )
 
-        msgs = list_messages(project, BRANCH, "test")
+        msgs = list_messages(thread_dir(project, "test"))
         assert len(msgs) == 1
         assert msgs[0].body == "Multi-line\n\nbody with **markdown**"
         assert msgs[0].refs == ["file.py"]
@@ -241,7 +233,7 @@ class TestListMessages:
 
     def test_missing_thread_raises(self, project: Path) -> None:
         with pytest.raises(FileNotFoundError):
-            list_messages(project, BRANCH, "nonexistent")
+            list_messages(thread_dir(project, "nonexistent"))
 
 
 class TestEndToEnd:
@@ -250,7 +242,6 @@ class TestEndToEnd:
         # King starts a council thread
         meta = create_thread(
             project,
-            BRANCH,
             "council-caching-debate",
             members=["king", "claude", "codex"],
             pattern="council",
@@ -259,9 +250,7 @@ class TestEndToEnd:
 
         # King asks a question
         add_message(
-            project,
-            BRANCH,
-            "council-caching-debate",
+            thread_dir(project, "council-caching-debate"),
             from_="king",
             to="all",
             body="Should we use Redis or Memcached?",
@@ -269,28 +258,30 @@ class TestEndToEnd:
         )
 
         # Advisors respond
-        add_message(project, BRANCH, "council-caching-debate", from_="claude", to="king", body="Redis for persistence.")
         add_message(
-            project, BRANCH, "council-caching-debate", from_="codex", to="king", body="Memcached for simplicity."
+            thread_dir(project, "council-caching-debate"), from_="claude", to="king", body="Redis for persistence."
+        )
+        add_message(
+            thread_dir(project, "council-caching-debate"), from_="codex", to="king", body="Memcached for simplicity."
         )
 
         # King follows up with one member
         add_message(
-            project, BRANCH, "council-caching-debate", from_="king", to="codex", body="Elaborate on simplicity?"
+            thread_dir(project, "council-caching-debate"), from_="king", to="codex", body="Elaborate on simplicity?"
         )
         add_message(
-            project, BRANCH, "council-caching-debate", from_="codex", to="king", body="Less config, no disk I/O."
+            thread_dir(project, "council-caching-debate"), from_="codex", to="king", body="Less config, no disk I/O."
         )
 
         # Verify full history
-        msgs = list_messages(project, BRANCH, "council-caching-debate")
+        msgs = list_messages(thread_dir(project, "council-caching-debate"))
         assert len(msgs) == 5
         assert [m.sequence for m in msgs] == [1, 2, 3, 4, 5]
         assert msgs[0].from_ == "king"
         assert msgs[3].to == "codex"
 
         # Verify thread appears in listing
-        threads = list_threads(project, BRANCH)
+        threads = list_threads(project)
         assert len(threads) == 1
         assert threads[0].id == "council-caching-debate"
 
@@ -299,8 +290,8 @@ class TestFormatThreadHistory:
     """Tests for format_thread_history()."""
 
     def test_empty_thread(self, project: Path) -> None:
-        create_thread(project, BRANCH, "empty", ["king", "claude"], "council")
-        tdir = thread_dir(project, BRANCH, "empty")
+        create_thread(project, "empty", ["king", "claude"], "council")
+        tdir = thread_dir(project, "empty")
 
         result = format_thread_history(tdir, "claude")
 
@@ -308,9 +299,9 @@ class TestFormatThreadHistory:
         assert "Read the full conversation above" in result
 
     def test_single_message(self, project: Path) -> None:
-        create_thread(project, BRANCH, "single", ["king", "claude"], "council")
-        add_message(project, BRANCH, "single", from_="king", to="all", body="What do you think?")
-        tdir = thread_dir(project, BRANCH, "single")
+        create_thread(project, "single", ["king", "claude"], "council")
+        add_message(thread_dir(project, "single"), from_="king", to="all", body="What do you think?")
+        tdir = thread_dir(project, "single")
 
         result = format_thread_history(tdir, "claude")
 
@@ -320,11 +311,11 @@ class TestFormatThreadHistory:
         assert "Engage with what others have said" in result
 
     def test_multi_member_conversation(self, project: Path) -> None:
-        create_thread(project, BRANCH, "multi", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "multi", from_="king", to="all", body="Should we use Redis?")
-        add_message(project, BRANCH, "multi", from_="claude", to="king", body="Yes, for persistence.")
-        add_message(project, BRANCH, "multi", from_="codex", to="king", body="No, Memcached is simpler.")
-        tdir = thread_dir(project, BRANCH, "multi")
+        create_thread(project, "multi", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "multi"), from_="king", to="all", body="Should we use Redis?")
+        add_message(thread_dir(project, "multi"), from_="claude", to="king", body="Yes, for persistence.")
+        add_message(thread_dir(project, "multi"), from_="codex", to="king", body="No, Memcached is simpler.")
+        tdir = thread_dir(project, "multi")
 
         result = format_thread_history(tdir, "codex")
 
@@ -340,11 +331,11 @@ class TestFormatThreadHistory:
         assert king_pos < claude_pos < codex_pos
 
     def test_directed_messages_included_with_recipient(self, project: Path) -> None:
-        create_thread(project, BRANCH, "directed", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "directed", from_="king", to="all", body="General question")
-        add_message(project, BRANCH, "directed", from_="king", to="claude", body="Claude, elaborate?")
-        add_message(project, BRANCH, "directed", from_="claude", to="king", body="Here's more detail.")
-        tdir = thread_dir(project, BRANCH, "directed")
+        create_thread(project, "directed", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "directed"), from_="king", to="all", body="General question")
+        add_message(thread_dir(project, "directed"), from_="king", to="claude", body="Claude, elaborate?")
+        add_message(thread_dir(project, "directed"), from_="claude", to="king", body="Here's more detail.")
+        tdir = thread_dir(project, "directed")
 
         # codex should see the directed message too (full visibility)
         result = format_thread_history(tdir, "codex")
@@ -354,9 +345,9 @@ class TestFormatThreadHistory:
         assert "claude: Here's more detail." in result
 
     def test_broadcast_messages_no_recipient_annotation(self, project: Path) -> None:
-        create_thread(project, BRANCH, "broadcast", ["king", "claude"], "council")
-        add_message(project, BRANCH, "broadcast", from_="king", to="all", body="Hello all")
-        tdir = thread_dir(project, BRANCH, "broadcast")
+        create_thread(project, "broadcast", ["king", "claude"], "council")
+        add_message(thread_dir(project, "broadcast"), from_="king", to="all", body="Hello all")
+        tdir = thread_dir(project, "broadcast")
 
         result = format_thread_history(tdir, "claude")
 
@@ -365,9 +356,9 @@ class TestFormatThreadHistory:
         assert "(to all)" not in result
 
     def test_custom_suffix(self, project: Path) -> None:
-        create_thread(project, BRANCH, "suffix", ["king", "claude"], "council")
-        add_message(project, BRANCH, "suffix", from_="king", to="all", body="Hi")
-        tdir = thread_dir(project, BRANCH, "suffix")
+        create_thread(project, "suffix", ["king", "claude"], "council")
+        add_message(thread_dir(project, "suffix"), from_="king", to="all", body="Hi")
+        tdir = thread_dir(project, "suffix")
 
         result = format_thread_history(tdir, "claude", suffix="Respond with a code review.")
 
@@ -375,10 +366,10 @@ class TestFormatThreadHistory:
 
     def test_default_suffix_includes_discussion_guidance(self, project: Path) -> None:
         """Default suffix should guide members to engage with prior discussion."""
-        create_thread(project, BRANCH, "guidance", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "guidance", from_="king", to="all", body="Should we use Redis?")
-        add_message(project, BRANCH, "guidance", from_="claude", to="king", body="Yes, for persistence.")
-        tdir = thread_dir(project, BRANCH, "guidance")
+        create_thread(project, "guidance", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "guidance"), from_="king", to="all", body="Should we use Redis?")
+        add_message(thread_dir(project, "guidance"), from_="claude", to="king", body="Yes, for persistence.")
+        tdir = thread_dir(project, "guidance")
 
         result = format_thread_history(tdir, "codex")
 
@@ -392,9 +383,9 @@ class TestFormatThreadHistory:
         assert "direct and concise" in result.lower()
 
     def test_multiline_body_preserved(self, project: Path) -> None:
-        create_thread(project, BRANCH, "multiline", ["king", "claude"], "council")
-        add_message(project, BRANCH, "multiline", from_="king", to="all", body="Line one\n\nLine two\n\n## Heading")
-        tdir = thread_dir(project, BRANCH, "multiline")
+        create_thread(project, "multiline", ["king", "claude"], "council")
+        add_message(thread_dir(project, "multiline"), from_="king", to="all", body="Line one\n\nLine two\n\n## Heading")
+        tdir = thread_dir(project, "multiline")
 
         result = format_thread_history(tdir, "claude")
 
@@ -410,12 +401,12 @@ class TestThreadResponseStatus:
             thread_response_status,
         )
 
-        create_thread(project, BRANCH, "council-ok", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "council-ok", from_="king", to="all", body="Question")
-        add_message(project, BRANCH, "council-ok", from_="claude", to="king", body="Good answer")
-        add_message(project, BRANCH, "council-ok", from_="codex", to="king", body="Also good")
+        create_thread(project, "council-ok", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "council-ok"), from_="king", to="all", body="Question")
+        add_message(thread_dir(project, "council-ok"), from_="claude", to="king", body="Good answer")
+        add_message(thread_dir(project, "council-ok"), from_="codex", to="king", body="Also good")
 
-        status = thread_response_status(project, BRANCH, "council-ok")
+        status = thread_response_status(project, "council-ok")
 
         assert status.responded == {"claude", "codex"}
         assert status.pending == set()
@@ -425,11 +416,11 @@ class TestThreadResponseStatus:
     def test_pending_member(self, project: Path) -> None:
         from kingdom.thread import MEMBER_PENDING, MEMBER_RESPONDED, thread_response_status
 
-        create_thread(project, BRANCH, "council-wait", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "council-wait", from_="king", to="all", body="Question")
-        add_message(project, BRANCH, "council-wait", from_="claude", to="king", body="My answer")
+        create_thread(project, "council-wait", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "council-wait"), from_="king", to="all", body="Question")
+        add_message(thread_dir(project, "council-wait"), from_="claude", to="king", body="My answer")
 
-        status = thread_response_status(project, BRANCH, "council-wait")
+        status = thread_response_status(project, "council-wait")
 
         assert status.member_states["claude"].state == MEMBER_RESPONDED
         assert status.member_states["codex"].state == MEMBER_PENDING
@@ -438,14 +429,14 @@ class TestThreadResponseStatus:
     def test_errored_member(self, project: Path) -> None:
         from kingdom.thread import MEMBER_ERRORED, MEMBER_RESPONDED, thread_response_status
 
-        create_thread(project, BRANCH, "council-err", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "council-err", from_="king", to="all", body="Question")
-        add_message(project, BRANCH, "council-err", from_="claude", to="king", body="Good answer")
+        create_thread(project, "council-err", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "council-err"), from_="king", to="all", body="Question")
+        add_message(thread_dir(project, "council-err"), from_="claude", to="king", body="Good answer")
         add_message(
-            project, BRANCH, "council-err", from_="codex", to="king", body="*Error: Exit code 1*", status="error"
+            thread_dir(project, "council-err"), from_="codex", to="king", body="*Error: Exit code 1*", status="error"
         )
 
-        status = thread_response_status(project, BRANCH, "council-err")
+        status = thread_response_status(project, "council-err")
 
         assert status.member_states["claude"].state == MEMBER_RESPONDED
         assert status.member_states["codex"].state == MEMBER_ERRORED
@@ -455,20 +446,18 @@ class TestThreadResponseStatus:
     def test_timed_out_member(self, project: Path) -> None:
         from kingdom.thread import MEMBER_RESPONDED, MEMBER_TIMED_OUT, thread_response_status
 
-        create_thread(project, BRANCH, "council-to", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "council-to", from_="king", to="all", body="Question")
-        add_message(project, BRANCH, "council-to", from_="claude", to="king", body="Good answer")
+        create_thread(project, "council-to", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "council-to"), from_="king", to="all", body="Question")
+        add_message(thread_dir(project, "council-to"), from_="claude", to="king", body="Good answer")
         add_message(
-            project,
-            BRANCH,
-            "council-to",
+            thread_dir(project, "council-to"),
             from_="codex",
             to="king",
             body="*Error: Timeout after 600s*",
             status="timeout",
         )
 
-        status = thread_response_status(project, BRANCH, "council-to")
+        status = thread_response_status(project, "council-to")
 
         assert status.member_states["claude"].state == MEMBER_RESPONDED
         assert status.member_states["codex"].state == MEMBER_TIMED_OUT
@@ -476,14 +465,14 @@ class TestThreadResponseStatus:
     def test_running_member_with_stream_file(self, project: Path) -> None:
         from kingdom.thread import MEMBER_RUNNING, thread_response_status
 
-        create_thread(project, BRANCH, "council-run", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "council-run", from_="king", to="all", body="Question")
+        create_thread(project, "council-run", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "council-run"), from_="king", to="all", body="Question")
 
         # Simulate an active stream file (agent is running)
-        tdir = thread_dir(project, BRANCH, "council-run")
+        tdir = thread_dir(project, "council-run")
         (tdir / ".stream-claude.jsonl").write_text('{"type":"stream_event"}\n')
 
-        status = thread_response_status(project, BRANCH, "council-run")
+        status = thread_response_status(project, "council-run")
 
         assert status.member_states["claude"].state == MEMBER_RUNNING
         assert "claude" in status.pending  # still counted as pending (no message yet)
@@ -491,19 +480,17 @@ class TestThreadResponseStatus:
     def test_empty_response_member(self, project: Path) -> None:
         from kingdom.thread import MEMBER_ERRORED, thread_response_status
 
-        create_thread(project, BRANCH, "council-empty", ["king", "claude"], "council")
-        add_message(project, BRANCH, "council-empty", from_="king", to="all", body="Question")
+        create_thread(project, "council-empty", ["king", "claude"], "council")
+        add_message(thread_dir(project, "council-empty"), from_="king", to="all", body="Question")
         add_message(
-            project,
-            BRANCH,
-            "council-empty",
+            thread_dir(project, "council-empty"),
             from_="claude",
             to="king",
             body="*Empty response — no text or error returned.*",
             status="error",
         )
 
-        status = thread_response_status(project, BRANCH, "council-empty")
+        status = thread_response_status(project, "council-empty")
 
         assert status.member_states["claude"].state == MEMBER_ERRORED
 
@@ -512,24 +499,24 @@ class TestMessageStatus:
     """Tests for optional status field in message frontmatter."""
 
     def test_add_message_with_status_roundtrips(self, project: Path) -> None:
-        create_thread(project, BRANCH, "status-rt", ["king", "claude"], "council")
+        create_thread(project, "status-rt", ["king", "claude"], "council")
         msg = add_message(
-            project, BRANCH, "status-rt", from_="claude", to="king", body="Partial answer", status="timeout"
+            thread_dir(project, "status-rt"), from_="claude", to="king", body="Partial answer", status="timeout"
         )
         assert msg.status == "timeout"
 
         # Parse back from disk
-        tdir = thread_dir(project, BRANCH, "status-rt")
+        tdir = thread_dir(project, "status-rt")
         parsed = parse_message(tdir / "0001-claude.md")
         assert parsed.status == "timeout"
         assert parsed.body == "Partial answer"
 
     def test_add_message_without_status_backward_compatible(self, project: Path) -> None:
-        create_thread(project, BRANCH, "status-none", ["king", "claude"], "council")
-        msg = add_message(project, BRANCH, "status-none", from_="king", to="all", body="Hello")
+        create_thread(project, "status-none", ["king", "claude"], "council")
+        msg = add_message(thread_dir(project, "status-none"), from_="king", to="all", body="Hello")
         assert msg.status is None
 
-        tdir = thread_dir(project, BRANCH, "status-none")
+        tdir = thread_dir(project, "status-none")
         content = (tdir / "0001-king.md").read_text()
         assert "status:" not in content
 
@@ -537,20 +524,22 @@ class TestMessageStatus:
         assert parsed.status is None
 
     def test_add_message_complete_status(self, project: Path) -> None:
-        create_thread(project, BRANCH, "status-ok", ["king", "claude"], "council")
-        add_message(project, BRANCH, "status-ok", from_="claude", to="king", body="Full answer", status="complete")
+        create_thread(project, "status-ok", ["king", "claude"], "council")
+        add_message(thread_dir(project, "status-ok"), from_="claude", to="king", body="Full answer", status="complete")
 
-        tdir = thread_dir(project, BRANCH, "status-ok")
+        tdir = thread_dir(project, "status-ok")
         parsed = parse_message(tdir / "0001-claude.md")
         assert parsed.status == "complete"
 
     def test_list_messages_preserves_status(self, project: Path) -> None:
-        create_thread(project, BRANCH, "status-list", ["king", "claude", "codex"], "council")
-        add_message(project, BRANCH, "status-list", from_="king", to="all", body="Q?")
-        add_message(project, BRANCH, "status-list", from_="claude", to="king", body="Good answer", status="complete")
-        add_message(project, BRANCH, "status-list", from_="codex", to="king", body="Partial", status="timeout")
+        create_thread(project, "status-list", ["king", "claude", "codex"], "council")
+        add_message(thread_dir(project, "status-list"), from_="king", to="all", body="Q?")
+        add_message(
+            thread_dir(project, "status-list"), from_="claude", to="king", body="Good answer", status="complete"
+        )
+        add_message(thread_dir(project, "status-list"), from_="codex", to="king", body="Partial", status="timeout")
 
-        msgs = list_messages(project, BRANCH, "status-list")
+        msgs = list_messages(thread_dir(project, "status-list"))
         assert msgs[0].status is None  # king message, no status
         assert msgs[1].status == "complete"
         assert msgs[2].status == "timeout"
@@ -558,11 +547,9 @@ class TestMessageStatus:
 
 class TestMessageRuntimeMetadata:
     def test_runtime_metadata_roundtrips(self, project: Path) -> None:
-        create_thread(project, BRANCH, "runtime-meta", ["king", "claude"], "council")
+        create_thread(project, "runtime-meta", ["king", "claude"], "council")
         add_message(
-            project,
-            BRANCH,
-            "runtime-meta",
+            thread_dir(project, "runtime-meta"),
             from_="claude",
             to="king",
             body="Answer",
@@ -574,7 +561,7 @@ class TestMessageRuntimeMetadata:
             cli_version="2.1.123 (Claude Code)",
         )
 
-        parsed = parse_message(thread_dir(project, BRANCH, "runtime-meta") / "0001-claude.md")
+        parsed = parse_message(thread_dir(project, "runtime-meta") / "0001-claude.md")
         assert parsed.backend == "claude_code"
         assert parsed.model == "claude-opus-4-8"
         assert parsed.model_source == "observed"
@@ -590,33 +577,33 @@ class TestThreadResponseStatusWithMetadata:
         """Status=timeout is classified as timed_out even without error body prefix."""
         from kingdom.thread import MEMBER_TIMED_OUT, thread_response_status
 
-        create_thread(project, BRANCH, "meta-to", ["king", "claude"], "council")
-        add_message(project, BRANCH, "meta-to", from_="king", to="all", body="Q?")
+        create_thread(project, "meta-to", ["king", "claude"], "council")
+        add_message(thread_dir(project, "meta-to"), from_="king", to="all", body="Q?")
         add_message(
-            project, BRANCH, "meta-to", from_="claude", to="king", body="Partial answer here...", status="timeout"
+            thread_dir(project, "meta-to"), from_="claude", to="king", body="Partial answer here...", status="timeout"
         )
 
-        status = thread_response_status(project, BRANCH, "meta-to")
+        status = thread_response_status(project, "meta-to")
         assert status.member_states["claude"].state == MEMBER_TIMED_OUT
 
     def test_error_status_metadata(self, project: Path) -> None:
         from kingdom.thread import MEMBER_ERRORED, thread_response_status
 
-        create_thread(project, BRANCH, "meta-err", ["king", "claude"], "council")
-        add_message(project, BRANCH, "meta-err", from_="king", to="all", body="Q?")
-        add_message(project, BRANCH, "meta-err", from_="claude", to="king", body="Some text", status="error")
+        create_thread(project, "meta-err", ["king", "claude"], "council")
+        add_message(thread_dir(project, "meta-err"), from_="king", to="all", body="Q?")
+        add_message(thread_dir(project, "meta-err"), from_="claude", to="king", body="Some text", status="error")
 
-        status = thread_response_status(project, BRANCH, "meta-err")
+        status = thread_response_status(project, "meta-err")
         assert status.member_states["claude"].state == MEMBER_ERRORED
 
     def test_complete_status_metadata(self, project: Path) -> None:
         from kingdom.thread import MEMBER_RESPONDED, thread_response_status
 
-        create_thread(project, BRANCH, "meta-ok", ["king", "claude"], "council")
-        add_message(project, BRANCH, "meta-ok", from_="king", to="all", body="Q?")
-        add_message(project, BRANCH, "meta-ok", from_="claude", to="king", body="Full answer", status="complete")
+        create_thread(project, "meta-ok", ["king", "claude"], "council")
+        add_message(thread_dir(project, "meta-ok"), from_="king", to="all", body="Q?")
+        add_message(thread_dir(project, "meta-ok"), from_="claude", to="king", body="Full answer", status="complete")
 
-        status = thread_response_status(project, BRANCH, "meta-ok")
+        status = thread_response_status(project, "meta-ok")
         assert status.member_states["claude"].state == MEMBER_RESPONDED
 
 

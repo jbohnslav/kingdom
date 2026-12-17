@@ -12,10 +12,10 @@ wheels/
 # Third-party repos (local design/strategy reference only)
 third-party/
 
-# Council threads and peasant work logs (generated locally)
+# Council threads (generated locally)
 .kd/**/threads/
 
-# Claude Code local settings (synced into worktrees by kd)
+# Claude Code local settings
 .claude/
 
 # Kingdom operational state (json/logs ignored via .kd/.gitignore)

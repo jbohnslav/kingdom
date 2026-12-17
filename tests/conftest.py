@@ -6,9 +6,10 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
-from kingdom.state import ensure_branch_layout, set_current_run
+from kingdom.state import ensure_base_layout
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -47,17 +48,9 @@ def branch_name(request: pytest.FixtureRequest) -> str:
 
 
 @pytest.fixture()
-def project(tmp_path: Path, branch_name: str) -> Path:
-    """Create a minimal project with branch layout."""
-    ensure_branch_layout(tmp_path, branch_name)
-    return tmp_path
-
-
-@pytest.fixture()
-def project_with_run(tmp_path: Path, branch_name: str) -> Path:
-    """Create a minimal project with branch layout and set current run."""
-    ensure_branch_layout(tmp_path, branch_name)
-    set_current_run(tmp_path, branch_name)
+def project(tmp_path: Path) -> Path:
+    """Create a minimal project without a legacy workspace."""
+    ensure_base_layout(tmp_path)
     return tmp_path
 
 
@@ -69,14 +62,9 @@ def cli_runner() -> CliRunner:
 
 @pytest.fixture()
 def cli_project(branch_name: str) -> Generator[Path, None, None]:
-    """Create an isolated filesystem project for CLI tests.
-
-    Combines CliRunner.isolated_filesystem(), ensure_branch_layout(),
-    and set_current_run() into a single fixture.
-    """
+    """Create an isolated filesystem project for CLI tests."""
     runner = CliRunner()
     with runner.isolated_filesystem():
         base = Path.cwd()
         ensure_branch_layout(base, branch_name)
-        set_current_run(base, branch_name)
         yield base

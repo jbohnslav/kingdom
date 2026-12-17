@@ -73,36 +73,10 @@ class Council:
             mode=cfg.council.ask.mode,
         )
 
-    def query(self, prompt: str) -> dict[str, AgentResponse]:
-        """Query all members in parallel and return responses."""
-        responses: dict[str, AgentResponse] = {}
-
-        with ThreadPoolExecutor(max_workers=len(self.members)) as executor:
-            futures = {executor.submit(member.query, prompt, self.timeout): member for member in self.members}
-
-            for future in as_completed(futures):
-                member = futures[future]
-                error = future.exception()
-                if error is not None:
-                    responses[member.name] = member.add_runtime_metadata(
-                        AgentResponse(
-                            name=member.name,
-                            text="",
-                            error=str(error),
-                            elapsed=0.0,
-                            raw="",
-                        )
-                    )
-                    continue
-                responses[member.name] = future.result()
-
-        return responses
-
     def query_to_thread(
         self,
         prompt: str,
         base: Path,
-        branch: str,
         thread_id: str,
         callback: Callable[[str, AgentResponse], None] | None = None,
     ) -> dict[str, AgentResponse]:
@@ -110,7 +84,7 @@ class Council:
         from kingdom.thread import add_message, thread_dir
 
         responses: dict[str, AgentResponse] = {}
-        tdir = thread_dir(base, branch, thread_id)
+        tdir = thread_dir(base, thread_id)
         tdir.mkdir(parents=True, exist_ok=True)
 
         with ThreadPoolExecutor(max_workers=len(self.members)) as executor:
@@ -134,9 +108,7 @@ class Council:
 
                 # Write to thread
                 add_message(
-                    base,
-                    branch,
-                    thread_id,
+                    tdir,
                     from_=member.name,
                     to="king",
                     body=response.thread_body(),
@@ -162,12 +134,12 @@ class Council:
                 return member
         return None
 
-    def load_sessions(self, base: Path, branch: str) -> None:
+    def load_sessions(self, base: Path) -> None:
         for member in self.members:
-            state = get_agent_state(base, branch, member.name)
+            state = get_agent_state(base, member.name)
             if state.resume_id:
                 member.session_id = state.resume_id
 
-    def save_sessions(self, base: Path, branch: str) -> None:
+    def save_sessions(self, base: Path) -> None:
         for member in self.members:
-            update_agent_state(base, branch, member.name, resume_id=member.session_id)
+            update_agent_state(base, member.name, resume_id=member.session_id)

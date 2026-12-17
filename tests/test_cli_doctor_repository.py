@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+from legacy import ensure_branch_layout
 from typer.testing import CliRunner
 
 from kingdom.cli import app
@@ -11,7 +12,7 @@ from kingdom.cli.helpers import bundled_skill_files, write_skill_bundle
 from kingdom.cli.plugin import HOOK_CONFIG
 from kingdom.codex_plugin import install_codex_plugin
 from kingdom.doctor import claude_install_issues, codex_install_issues, skill_install_issues
-from kingdom.state import branch_root, ensure_branch_layout, write_json
+from kingdom.state import branch_root, write_json
 from kingdom.ticket import Ticket, write_ticket
 
 runner = CliRunner()
@@ -68,6 +69,7 @@ def test_doctor_reports_repository_and_host_drift_without_writing(tmp_path: Path
         tickets_dir / "active2.md",
     )
     bad_resolution = base / ".kd" / "backlog" / "tickets" / "bad1.md"
+    bad_resolution.parent.mkdir(parents=True, exist_ok=True)
     bad_resolution.write_text(
         '---\nid: "bad1"\nstatus: closed\ndeps: []\nlinks: []\n'
         "created: 2026-07-01T12:00:00Z\ntype: task\npriority: 2\n"
@@ -103,13 +105,11 @@ def test_doctor_reports_repository_and_host_drift_without_writing(tmp_path: Path
     assert set(report) >= {
         "config",
         "agents",
-        "bindings",
         "contexts",
         "tickets",
         "resolutions",
         "host_installs",
     }
-    assert {issue["code"] for issue in report["bindings"]} >= {"binding.exact_ambiguous"}
     assert {issue["code"] for issue in report["contexts"]} >= {
         "context.invalid",
         "context.orphan",
@@ -122,10 +122,9 @@ def test_doctor_reports_repository_and_host_drift_without_writing(tmp_path: Path
     }
     repairs = "\n".join(
         issue["repair"]
-        for section in ("bindings", "contexts", "tickets", "resolutions", "host_installs")
+        for section in ("contexts", "tickets", "resolutions", "host_installs")
         for issue in report[section]
     )
-    assert "kd tk start <id>" in repairs
     assert "kd tk reopen bad1" in repairs
     assert "kd plugin enable" in repairs
     assert "kd plugin install codex" in repairs
@@ -154,7 +153,7 @@ def test_doctor_ignores_inactive_context_with_historical_ticket_id(tmp_path: Pat
     assert execution_context_issues(tmp_path) == []
 
 
-def test_doctor_allows_parent_subagent_sharing_but_flags_unrelated_owner(tmp_path: Path) -> None:
+def test_doctor_allows_independent_hands_to_share_tickets(tmp_path: Path) -> None:
     from kingdom.doctor import execution_context_issues
 
     tickets = ensure_branch_layout(tmp_path, "feature-upgrade") / "tickets"
@@ -173,45 +172,7 @@ def test_doctor_allows_parent_subagent_sharing_but_flags_unrelated_owner(tmp_pat
 
     issues = execution_context_issues(tmp_path)
 
-    assert [issue.code for issue in issues] == ["binding.mismatch"]
-    assert issues[0].path == ".kd/runtime/contexts/other.json"
-    assert "kd tk start" not in issues[0].repair
-    assert "mv -n" in issues[0].repair
-
-
-def test_doctor_detects_one_exact_context_assigned_to_multiple_tickets(tmp_path: Path) -> None:
-    from kingdom.doctor import binding_issues
-
-    tickets = ensure_branch_layout(tmp_path, "feature-upgrade") / "tickets"
-    for ticket_id in ("one1", "two2"):
-        write_ticket(
-            Ticket(id=ticket_id, status="in_progress", title=ticket_id, assignee="codex:shared"),
-            tickets / f"{ticket_id}.md",
-        )
-    write_context(tmp_path, "shared", "one1")
-
-    issues = binding_issues(tmp_path)
-
-    assert [issue.code for issue in issues] == ["binding.exact_ambiguous"]
-    assert "one1" in issues[0].message
-    assert "two2" in issues[0].message
-
-
-def test_doctor_detects_exact_context_conflicts_across_branches(tmp_path: Path) -> None:
-    from kingdom.doctor import binding_issues
-
-    for branch, ticket_id in (("feature-one", "one1"), ("feature-two", "two2")):
-        tickets = ensure_branch_layout(tmp_path, branch) / "tickets"
-        write_ticket(
-            Ticket(id=ticket_id, status="in_progress", title=ticket_id, assignee="codex:shared"),
-            tickets / f"{ticket_id}.md",
-        )
-
-    issues = binding_issues(tmp_path)
-
-    assert [issue.code for issue in issues] == ["binding.exact_ambiguous"]
-    assert "one1" in issues[0].message
-    assert "two2" in issues[0].message
+    assert not issues
 
 
 def test_doctor_distinguishes_context_location_drift_from_missing_ticket(tmp_path: Path) -> None:

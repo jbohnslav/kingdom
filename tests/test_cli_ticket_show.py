@@ -424,8 +424,8 @@ class TestTicketShow:
         # Body content
         assert "Some body text" in output
 
-    def test_show_panel_shows_assignee_when_present(self, cli_project: Path) -> None:
-        """Assignee row should appear in panel when ticket has an assignee."""
+    def test_show_panel_ignores_legacy_assignee(self, cli_project: Path) -> None:
+        """Historical assignees are only metadata."""
         tickets_dir = branch_root(cli_project, BRANCH) / "tickets"
         ticket = Ticket(
             id="ee88",
@@ -440,8 +440,8 @@ class TestTicketShow:
         result = runner.invoke(ticket_app, ["show", "ee88", "--rich"])
 
         assert result.exit_code == 0
-        assert "assignee" in result.output
-        assert "hand" in result.output
+        assert "assignee" not in result.output
+        assert "assignee: hand" in runner.invoke(ticket_app, ["show", "ee88"]).output
 
     def test_show_panel_hides_assignee_when_absent(self, cli_project: Path) -> None:
         """Assignee row should not appear when ticket has no assignee."""
@@ -530,3 +530,27 @@ class TestTicketShowRelationships:
         assert result.exit_code == 0
         assert "Children" in result.output
         assert "bbbb" in result.output
+
+
+def test_show_all_reads_selected_and_historical_dependencies_once(cli_project: Path) -> None:
+    from unittest.mock import patch
+
+    from kingdom.ticket import read_ticket
+
+    root = cli_project / ".kd"
+    for tid, status in [
+        ("first", "open"),
+        ("second", "in_progress"),
+        ("idea-123", "backlog"),
+        ("finished-123", "closed"),
+    ]:
+        write_ticket(Ticket(id=tid, status=status, title=tid, deps=["past"]), root / f"tickets/{tid}.md")
+    write_ticket(Ticket(id="past", status="closed", title="Archived"), root / "archive/backlog/tickets/past.md")
+    for mode in ([], ["--json"], ["--rich"]):
+        with patch("kingdom.ticket.read_ticket", wraps=read_ticket) as read:
+            result = runner.invoke(ticket_app, ["show", "--all", *mode])
+            assert result.exit_code == 0, result.output
+            assert read.call_count == 5
+        assert "first" in result.output and "second" in result.output
+        assert "idea-123" not in result.output and "finished-123" not in result.output
+        assert "past" in result.output and "closed" in result.output

@@ -164,6 +164,18 @@
       }
     },
     {
+      "expected": "pre_tool_use",
+      "payload": {
+        "hook_event_name": "PreToolUse",
+        "session_id": "codex-thread",
+        "agent_id": "codex-agent",
+        "cwd": "/workspace",
+        "tool_use_id": "call-1",
+        "tool_name": "Bash",
+        "tool_input": {"command": "kd tk current"}
+      }
+    },
+    {
       "expected": "post_tool_use",
       "payload": {
         "hook_event_name": "PostToolUse",

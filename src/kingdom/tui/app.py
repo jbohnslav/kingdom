@@ -27,8 +27,8 @@ from kingdom.state import read_json, write_json
 from kingdom.thread import (
     add_message,
     format_thread_history,
-    get_thread,
     list_messages,
+    read_thread_meta,
     thread_dir,
 )
 
@@ -173,53 +173,11 @@ def format_timestamp(ts: datetime) -> str:
     return local_ts.strftime("%a %H:%M")
 
 
-def build_branch_context(base: Path, branch: str) -> str:
-    """Build a context block with the current branch name and ticket summary.
+def build_project_context(base: Path) -> str:
+    """Share the project overview with interactive Council."""
+    from kingdom.overview import project_overview, render_overview
 
-    Returns a string like::
-
-        [Branch context]
-        Branch: feature/my-feature
-        Tickets:
-          e0eb  in_progress  P2  kd chat: inject branch context
-          a1b2  open         P1  Fix parsing bug
-        Contexts (concurrent agent sessions):
-          codex:abc123  codex/agent  e0eb
-
-    Returns an empty string if no branch info is available.
-    """
-    from kingdom.state import branch_root, compact_context_id, list_execution_contexts
-    from kingdom.ticket import list_tickets
-
-    lines = ["[Branch context]", f"Branch: {branch}"]
-
-    tickets_dir = branch_root(base, branch) / "tickets"
-    tickets = [t for t in list_tickets(tickets_dir) if t.status != "closed"]
-    if tickets:
-        lines.append("Tickets:")
-        for t in tickets:
-            status = t.status.replace("_", " ")
-            lines.append(f"  {t.id}  {status:12s}  P{t.priority}  {t.title}")
-
-    contexts = [context for context in list_execution_contexts(base, feature=branch) if context.get("ticket_id")]
-    if contexts:
-        lines.append("Contexts (concurrent agent sessions):")
-        for context in contexts:
-            states = []
-            if context["stale"]:
-                states.append("stale")
-            if not context["active"]:
-                states.append("completed")
-            state = f" ({', '.join(states)})" if states else ""
-            agent_type = f"/{context['agent_type']}" if context.get("agent_type") else ""
-            parent = context.get("parent_agent_id")
-            parent_label = f" child-of:{compact_context_id(parent)}" if isinstance(parent, str) else ""
-            lines.append(
-                f"  {compact_context_id(context['context_id'])}  "
-                f"{context['host']}/{context['role']}{agent_type}{state}{parent_label}  {context['ticket_id']}"
-            )
-
-    return "\n".join(lines) + "\n\n"
+    return "[Project context]\n" + render_overview(project_overview(base)) + "\n\n"
 
 
 class MessageLog(VerticalScroll):
@@ -443,15 +401,15 @@ class ChatApp(App):
     def __init__(
         self,
         base: Path,
-        branch: str,
         thread_id: str,
         debug_streams: bool = False,
         writable: bool = False,
         ansi_color: bool = False,
+        directory: Path | None = None,
     ) -> None:
         super().__init__(ansi_color=ansi_color)
         self.base = base
-        self.branch = branch
+        self.tdir = directory if directory is not None else thread_dir(base, thread_id)
         self.thread_id = thread_id
         self.debug_streams = debug_streams
         self.writable = writable
@@ -475,7 +433,7 @@ class ChatApp(App):
     def compose(self) -> ComposeResult:
         # Load thread metadata for header
         try:
-            meta = get_thread(self.base, self.branch, self.thread_id)
+            meta = read_thread_meta(self.tdir)
             self.member_names = [m for m in meta.members if m != "king"]
         except FileNotFoundError:
             self.member_names = []
@@ -493,7 +451,7 @@ class ChatApp(App):
     def on_mount(self) -> None:
         """Initialize poller, council, and start polling."""
 
-        tdir = thread_dir(self.base, self.branch, self.thread_id)
+        tdir = self.tdir
 
         # Clean up stale stream files from previous sessions so the poller
         # doesn't replay them as ghost streams.
@@ -518,13 +476,13 @@ class ChatApp(App):
         )
 
         # Create Council for direct query dispatch.  Chat is stateless: no
-        # load_sessions, no base/branch on members (prevents PID writes to
+        # load_sessions, no base on members (prevents PID writes to
         # shared session files).  Context comes from thread history injection.
         self.council = Council.create(base=self.base)
-        branch_context = build_branch_context(self.base, self.branch)
+        project_context = build_project_context(self.base)
         preamble_template = WRITABLE_CHAT_PREAMBLE if self.writable else CHAT_PREAMBLE
         for member in self.council.members:
-            member.preamble = preamble_template.format(name=member.name) + branch_context
+            member.preamble = preamble_template.format(name=member.name) + project_context
             if self.writable:
                 member.writable = True
 
@@ -651,7 +609,7 @@ class ChatApp(App):
     def load_history(self) -> None:
         """Load existing messages and render them in the message log."""
         try:
-            messages = list_messages(self.base, self.branch, self.thread_id)
+            messages = list_messages(self.tdir)
         except FileNotFoundError:
             return
 
@@ -807,7 +765,7 @@ class ChatApp(App):
         )
         queued = self.delivery_active
         self.delivery_queue.append(delivery)
-        write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+        write_pending_deliveries(self.tdir, self.delivery_queue)
 
         if queued:
             self.notify(f"Message queued ({len(self.delivery_queue)} waiting)")
@@ -842,23 +800,21 @@ class ChatApp(App):
                 self.generation += 1
                 await self.deliver_message(delivery, self.generation)
                 self.delivery_queue.popleft()
-                write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+                write_pending_deliveries(self.tdir, self.delivery_queue)
                 self.poll_updates()
         finally:
             self.delivery_active = False
 
     async def deliver_message(self, delivery: QueuedDelivery, generation: int) -> None:
         """Persist and dispatch one queued king message."""
-        prior_messages = list_messages(self.base, self.branch, self.thread_id)
+        prior_messages = list_messages(self.tdir)
         message = next((item for item in prior_messages if item.delivery_id == delivery.delivery_id), None)
         if message is None:
             log = self.query_one("#message-log", MessageLog)
             if not log.query(f"#king-{delivery.delivery_id}"):
                 self.render_king_message(delivery)
             message = add_message(
-                self.base,
-                self.branch,
-                self.thread_id,
+                self.tdir,
                 from_="king",
                 to=delivery.to,
                 body=delivery.body,
@@ -872,7 +828,7 @@ class ChatApp(App):
             is_first_exchange = not any(item.from_ != "king" for item in prior_messages)
             delivery = replace(delivery, first_exchange=is_first_exchange)
             self.delivery_queue[0] = delivery
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
 
         if delivery.chat_mode is None or delivery.auto_rounds is None:
             delivery = replace(
@@ -881,7 +837,7 @@ class ChatApp(App):
                 auto_rounds=self.auto_rounds if delivery.auto_rounds is None else delivery.auto_rounds,
             )
             self.delivery_queue[0] = delivery
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
 
         persisted_targets = Counter(
             item.from_ for item in prior_messages if item.delivery_id == delivery.delivery_id and item.from_ != "king"
@@ -893,7 +849,7 @@ class ChatApp(App):
                 completed_targets=(*delivery.completed_targets, *recovered_targets.elements()),
             )
             self.delivery_queue[0] = delivery
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
 
         self.active_delivery_id = delivery.delivery_id
         self.completed_delivery_targets = Counter(delivery.completed_targets)
@@ -915,7 +871,7 @@ class ChatApp(App):
         """Run the persisted delivery schedule, skipping completed occurrences."""
 
         targets = list(delivery.targets)
-        tdir = thread_dir(self.base, self.branch, self.thread_id)
+        tdir = self.tdir
         log = self.query_one("#message-log", MessageLog)
         for name in targets:
             if self.delivery_target_pending(name):
@@ -974,7 +930,7 @@ class ChatApp(App):
                 completed_targets=(*delivery.completed_targets, name),
             )
             self.completed_delivery_targets[name] += 1
-            write_pending_deliveries(thread_dir(self.base, self.branch, self.thread_id), self.delivery_queue)
+            write_pending_deliveries(self.tdir, self.delivery_queue)
             return
 
     async def run_query(self, member, stream_path: Path, generation: int | None = None) -> str | None:
@@ -989,7 +945,7 @@ class ChatApp(App):
         persisted = False
         try:
             timeout = self.council.timeout if self.council else 600
-            tdir = thread_dir(self.base, self.branch, self.thread_id)
+            tdir = self.tdir
             prompt_with_history = format_thread_history(tdir, member.name)
             response = await asyncio.to_thread(member.query, prompt_with_history, timeout, stream_path, max_retries=0)
 
@@ -1013,9 +969,7 @@ class ChatApp(App):
             if self.interrupted:
                 metadata["status"] = "interrupted"
             add_message(
-                self.base,
-                self.branch,
-                self.thread_id,
+                self.tdir,
                 from_=member.name,
                 to="king",
                 body=body,
@@ -1029,9 +983,7 @@ class ChatApp(App):
             logger.exception("Member query failed for %s", member.name)
             error_body = f"*Error: {exc}*"
             add_message(
-                self.base,
-                self.branch,
-                self.thread_id,
+                self.tdir,
                 from_=member.name,
                 to="king",
                 body=error_body,
@@ -1328,7 +1280,7 @@ class ChatApp(App):
         """Copy the last agent response to the system clipboard."""
         from .clipboard import ClipboardUnavailableError, copy_to_clipboard
 
-        messages = list_messages(self.base, self.branch, self.thread_id)
+        messages = list_messages(self.tdir)
         # Filter to non-king messages
         member_filter = arg.lower() if arg else None
         candidates = [m for m in messages if m.from_ != "king"]
@@ -1356,17 +1308,17 @@ class ChatApp(App):
         """Toggle writable mode for all council members."""
         self.writable = not self.writable
         if self.council:
-            branch_context = build_branch_context(self.base, self.branch)
+            project_context = build_project_context(self.base)
             preamble_template = WRITABLE_CHAT_PREAMBLE if self.writable else CHAT_PREAMBLE
             for member in self.council.members:
                 member.writable = self.writable
-                member.preamble = preamble_template.format(name=member.name) + branch_context
+                member.preamble = preamble_template.format(name=member.name) + project_context
         label = "ON — members can edit files and run commands" if self.writable else "OFF — advisory only"
         self.show_system_message(f"Writable mode: {label}")
 
     def cmd_status(self) -> None:
-        """Show the branch's tickets and execution-context assignments."""
-        self.show_system_message(build_branch_context(self.base, self.branch).rstrip())
+        """Show active projects and agent sessions."""
+        self.show_system_message(build_project_context(self.base).rstrip())
 
     def cmd_help(self) -> None:
         """Show available commands."""
@@ -1375,7 +1327,7 @@ class ChatApp(App):
             "/unmute <member> — re-include member in queries\n"
             "/copy [member]   — copy last agent response to clipboard\n"
             "/writable        — toggle writable mode (file edits, commands)\n"
-            "/status          — show branch tickets and concurrent agent contexts\n"
+            "/status          — show active projects and agent sessions\n"
             "/mute            — show currently muted members\n"
             "/help            — show this help\n"
             "/quit or /exit   — quit kd council chat\n"

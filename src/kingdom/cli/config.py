@@ -298,8 +298,6 @@ def get_doctor_checks(base: Path, *, config_path: Path | None = None) -> list[di
     active_names = {
         *cfg.council.members,
         *cfg.council.review_members,
-        cfg.peasant.agent,
-        cfg.lord.agent,
     }
 
     checks: list[dict[str, object]] = []

@@ -1,71 +1,67 @@
-# Upgrading existing repositories
+# Upgrading to the project-wide workflow
 
-`kd update` upgrades the Kingdom CLI and refreshes configured host integrations.
-Current Kingdom reads one repository layout and one execution-context format;
-it does not migrate older runtime formats automatically.
+Run `kd update` for an installed tool. Use `kd status` to find active work,
+`kd tk ls` for selected tickets and `kd tk ls --all` for the full inventory.
+Start working with `kd tk start <id>`. No branch setup or migration is required.
 
-## Current formats
+## Where your files are
 
-- Branch tickets and threads live under `.kd/branches/<branch>/`.
-- Session state uses `.kd/branches/<branch>/sessions/<agent>.json`.
-- Current-ticket bindings live under `.kd/runtime/contexts/` and identify their
-  owning host execution context. Ordinary terminal sessions also use this store.
-- Peasant worktrees use `.kd/worktrees/<branch>/<ticket>/`.
-- Ticket IDs are used as stored, without alternate filename or `kin-` aliases.
-- Closed tickets need explicit resolution fields; readiness checks do not infer
-  outcomes from old status or body text.
-- Council response messages carry explicit status metadata.
+Kingdom reads existing branch, backlog and archive tickets in the main
+checkout. It leaves the files in place, including when you change their
+status. Older open backlog files appear in the backlog until selected.
+If an ID appears more than once the CLI lists candidate paths and refuses
+to guess. Review the files and their references before resolving duplicates.
 
-Old `.kd/runs/` bundles, plaintext `.session` files, terminal-context records,
-unnamespaced worktrees, and generic `hand` assignments are no longer imported or
-used as fallback state. Historical ticket files can remain in the repository;
-retaining them does not make them current runtime inputs. No bulk rewrite of
-closed history is required for unrelated active workspaces.
+Linked worktrees always use the main checkout for tickets and activity.
+Inside a Git repository, a nested `.kd/` directory no longer selects a
+separate project. In a bare repository with linked worktrees, the shared
+directory is under the bare repository. Use `kd tk find <id>` to locate the
+file to edit. Commit tracked ticket changes from the main checkout.
 
-## Back up and verify
+**Before removing a linked worktree, run `kd doctor`.** Git can silently
+delete ignored tickets when it removes a worktree. Under “Linked worktree
+tickets”, Doctor lists files missing from the main checkout or differing
+at the same relative path. Back up these files and bring over edits you
+need. Kingdom never merges or deletes these copies during upgrade.
 
-Stop active Kingdom workers before changing versions. Preserve the complete
-state, including ignored runtime files, outside the working directory:
+Kingdom 2.0 checks once per repository during `kd update` or on the first
+plain `kd status` if you upgraded with 1.x or outside the repository.
+The check records completion in the Git directory under `kingdom/`
+(`.git/kingdom/` in a standard checkout), falling back to `.kd/runtime/`
+for other layouts. Ticket commands and `kd status --json`
+skip the check. Both `kd doctor` and `kd doctor --json` repeat it without
+writing files, even if only a linked worktree has tickets. The JSON report
+lists findings under `worktrees`.
 
-```bash
-cp -R .kd ../kd-backup-YYYYMMDD-HHMMSS
-kd update
-kd start
-kd doctor
-kd tk current
-```
+New tickets live under `.kd/tickets/`. Existing ignore rules stay in place.
+Fresh projects ignore tickets by default. To track them, remove `tickets/`
+from `.kd/.gitignore` and add the files from the main checkout. Local files
+survive a restart but need your own backup for disk failure protection.
 
-Check the selected workspace and execution context before resuming work. If an
-old binding is absent, explicitly select the intended ticket with `kd tk start`;
-starting a ticket reassigns it to the calling context. Diagnose
-invalid current state with `kd doctor`. Refresh the supported host integration
-with `kd plugin enable` or the appropriate `kd plugin install` command instead
-of relying on old hook-layout migration.
+## Command changes
 
-Configuration uses `effort`; remove the old `reasoning_effort` key. `kd start`
-is idempotent and has no `--force` option. In ticket creation, `-t`/`--title`
-sets the title and `--type` sets the type. Optional design documents are created
-with `kd design` and displayed with `kd design show`; they need no approval step.
+The first `kd tk create` replaces branch initialization. Pull and defer
+change status in place. The workspace readiness check, board moves, Lord
+and Peasant commands and separate design workflow are retired. Existing
+documents, sessions and worktrees are left alone. Old worker settings are
+ignored. Council chat, ask and review remain available. Use
+`kd council list --all` to find older conversations.
 
-## Workspace lifecycle
+For Codex subagent isolation, refresh the Kingdom plugin with `kd update`
+and review the new Bash `PreToolUse` hook in a fresh Codex session.
+When a child inherits its parent's thread ID, Kingdom matches the shell
+call to the child ID supplied by the hook. The temporary record contains
+only that ID and is removed after the call. If your host supplies neither
+a distinct thread nor matching hooks, set a separate `KD_CONTEXT` per Hand.
 
-`kd start <branch>` initializes or selects a workspace. `kd status --check`
-checks its tickets and closure evidence without changing state. There is no
-workspace `done` flag or global finalizer: ticket close/defer operations clear
-their bindings, `kd status --prune-stale` removes stale context bindings, and
-`kd peasant accept`, `clean`, and `prune` own worker cleanup.
+`kd tk assign` and `kd tk unassign` are retired. Old assignee fields remain
+in Markdown. Use `kd tk start <id>` to record your focus and `kd status`
+to see which sessions are working on each ticket.
 
-## Roll back
+Use `kd tk status` for `open`, `backlog`, `in_progress`, `in_review` or
+`blocked`. Use `kd tk close` and `kd tk reopen` for closure and reopening.
+Older custom statuses remain readable with `kd tk ls --all` and `kd tk show`.
 
-Restore the previous CLI version and the matching complete backup together.
-Preserve the upgraded state first:
-
-```bash
-mv -n .kd ../kd-after-upgrade
-cp -R ../kd-backup-YYYYMMDD-HHMMSS .kd
-uv tool install --force kingdom-cli==PREVIOUS_VERSION
-kd doctor
-```
-
-Neither state copy is deleted by these commands. The current version does not
-maintain old runtime records for older releases to read.
+For rollback, keep a copy of your original `.kd/`. Older releases cannot
+discover new project-level tickets. Save those files separately before
+restoring a prior version.

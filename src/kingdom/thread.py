@@ -1,12 +1,9 @@
 """Thread model for agent conversations.
 
-Threads are named conversations between agents. Council discussions,
-peasant work sessions, and direct messages are all threads.
-
-A thread is a directory under `.kd/branches/<branch>/threads/<thread-id>/`
+New conversations live under .kd/threads/<thread-id>/
 containing:
   - thread.json   — metadata (members, pattern, created_at) [gitignored]
-  - 0001-king.md  — sequential message files [tracked]
+  - 0001-king.md  — sequential message files
   - 0002-claude.md
 
 Message files use YAML frontmatter + markdown body:
@@ -35,6 +32,7 @@ from kingdom.state import (
     ensure_dir,
     normalize_branch_name,
     read_json,
+    threads_root,
     write_json,
 )
 
@@ -99,13 +97,9 @@ class ThreadMeta:
 # ---------------------------------------------------------------------------
 
 
-def threads_root(base: Path, branch: str) -> Path:
-    return branch_root(base, branch) / "threads"
-
-
-def thread_dir(base: Path, branch: str, thread_id: str) -> Path:
+def thread_dir(base: Path, thread_id: str) -> Path:
     normalized = normalize_branch_name(thread_id)
-    return threads_root(base, branch) / normalized
+    return threads_root(base) / normalized
 
 
 # ---------------------------------------------------------------------------
@@ -118,8 +112,8 @@ class ThreadLocation:
     """A thread with its source branch and archive status."""
 
     meta: ThreadMeta
-    branch: str
-    archived: bool
+    branch: str | None = None
+    archived: bool = False
 
 
 def archive_threads_root(base: Path, branch: str) -> Path:
@@ -163,12 +157,12 @@ def list_threads_in_dir(troot: Path) -> list[ThreadMeta]:
 
 def list_all_threads(base: Path, pattern: str | None = None) -> list[ThreadLocation]:
     """List threads across all branches and archive, sorted by created_at."""
-    results: list[ThreadLocation] = []
+    results = [ThreadLocation(meta) for meta in list_threads(base) if not pattern or meta.pattern == pattern]
     for branch_name, is_archived in list_all_branch_names(base):
         if is_archived:
             troot = archive_threads_root(base, branch_name)
         else:
-            troot = threads_root(base, branch_name)
+            troot = branch_root(base, branch_name) / "threads"
         for meta in list_threads_in_dir(troot):
             if pattern and meta.pattern != pattern:
                 continue
@@ -211,13 +205,16 @@ def resolve_thread_globally(
 
 def thread_dir_for_location(base: Path, loc: ThreadLocation) -> Path:
     """Return the thread directory path for a ThreadLocation."""
-    if loc.archived:
-        return archive_threads_root(base, loc.branch) / loc.meta.id
-    return thread_dir(base, loc.branch, loc.meta.id)
+    if loc.branch is None:
+        return thread_dir(base, loc.meta.id)
+    root = archive_threads_root(base, loc.branch) if loc.archived else branch_root(base, loc.branch) / "threads"
+    return root / loc.meta.id
 
 
-def list_messages_from_dir(tdir: Path) -> list[Message]:
+def list_messages(tdir: Path) -> list[Message]:
     """List all messages from a thread directory, in sequential order."""
+    if not tdir.exists():
+        raise FileNotFoundError(f"Thread not found: {tdir.name}")
     messages: list[Message] = []
     for path in sorted(tdir.glob("[0-9][0-9][0-9][0-9]-*.md")):
         try:
@@ -235,7 +232,6 @@ def list_messages_from_dir(tdir: Path) -> list[Message]:
 
 def create_thread(
     base: Path,
-    branch: str,
     thread_id: str,
     members: list[str],
     pattern: str,
@@ -245,7 +241,6 @@ def create_thread(
 
     Args:
         base: Project root.
-        branch: Branch name.
         thread_id: Human-readable thread slug (will be normalized).
         members: List of agent names participating.
         pattern: Thread pattern (council, work, direct).
@@ -258,7 +253,7 @@ def create_thread(
         FileExistsError: If the thread directory already exists.
     """
     normalized = normalize_branch_name(thread_id)
-    tdir = thread_dir(base, branch, normalized)
+    tdir = thread_dir(base, normalized)
 
     if tdir.exists():
         raise FileExistsError(f"Thread already exists: {normalized}")
@@ -309,12 +304,11 @@ def read_thread_meta(tdir: Path) -> ThreadMeta:
     )
 
 
-def get_thread(base: Path, branch: str, thread_id: str) -> ThreadMeta:
+def get_thread(base: Path, thread_id: str) -> ThreadMeta:
     """Load metadata for an existing thread.
 
     Args:
         base: Project root.
-        branch: Branch name.
         thread_id: Thread ID (normalized or raw).
 
     Returns:
@@ -323,43 +317,19 @@ def get_thread(base: Path, branch: str, thread_id: str) -> ThreadMeta:
     Raises:
         FileNotFoundError: If thread doesn't exist.
     """
-    tdir = thread_dir(base, branch, thread_id)
+    tdir = thread_dir(base, thread_id)
     if not tdir.exists():
         raise FileNotFoundError(f"Thread not found: {normalize_branch_name(thread_id)}")
     return read_thread_meta(tdir)
 
 
-def list_threads(base: Path, branch: str) -> list[ThreadMeta]:
-    """List all threads for a branch, sorted by created_at ascending.
-
-    Args:
-        base: Project root.
-        branch: Branch name.
-
-    Returns:
-        List of ThreadMeta, oldest first.
-    """
-    troot = threads_root(base, branch)
-    if not troot.exists():
-        return []
-
-    threads: list[ThreadMeta] = []
-    for entry in sorted(troot.iterdir()):
-        if entry.is_dir():
-            meta_path = entry / "thread.json"
-            if meta_path.exists():
-                try:
-                    threads.append(read_thread_meta(entry))
-                except (KeyError, FileNotFoundError):
-                    continue
-
-    threads.sort(key=lambda t: t.created_at)
-    return threads
+def list_threads(base: Path) -> list[ThreadMeta]:
+    """List project threads, oldest first."""
+    return sorted(list_threads_in_dir(threads_root(base)), key=lambda t: t.created_at)
 
 
 def resolve_thread(
     base: Path,
-    branch: str,
     partial_id: str,
     pattern: str | None = None,
 ) -> ThreadMeta:
@@ -371,7 +341,6 @@ def resolve_thread(
 
     Args:
         base: Project root.
-        branch: Branch name.
         partial_id: Full or prefix of a thread ID.
         pattern: Optional pattern filter (e.g. ``"council"``).
 
@@ -383,14 +352,14 @@ def resolve_thread(
         AmbiguousThreadMatch: Multiple threads match *partial_id*.
     """
     # Try exact match first
-    tdir = thread_dir(base, branch, partial_id)
+    tdir = thread_dir(base, partial_id)
     if tdir.exists():
         meta = read_thread_meta(tdir)
         if pattern is None or meta.pattern == pattern:
             return meta
 
     # Prefix match across all threads
-    all_threads = list_threads(base, branch)
+    all_threads = list_threads(base)
     if pattern:
         all_threads = [t for t in all_threads if t.pattern == pattern]
 
@@ -423,9 +392,7 @@ def next_message_number(tdir: Path) -> int:
 
 
 def add_message(
-    base: Path,
-    branch: str,
-    thread_id: str,
+    tdir: Path,
     from_: str,
     to: str,
     body: str,
@@ -442,9 +409,7 @@ def add_message(
     """Write the next sequential message file to a thread.
 
     Args:
-        base: Project root.
-        branch: Branch name.
-        thread_id: Thread ID.
+        tdir: Thread directory.
         from_: Sender name.
         to: Recipient name (or "all").
         body: Markdown message body.
@@ -464,9 +429,8 @@ def add_message(
     Raises:
         FileNotFoundError: If the thread doesn't exist.
     """
-    tdir = thread_dir(base, branch, thread_id)
     if not tdir.exists():
-        raise FileNotFoundError(f"Thread not found: {normalize_branch_name(thread_id)}")
+        raise FileNotFoundError(f"Thread not found: {tdir.name}")
 
     refs = refs or []
     seq = next_message_number(tdir)
@@ -609,7 +573,7 @@ class ThreadStatus:
     member_states: dict[str, MemberState] = field(default_factory=dict)
 
 
-def thread_response_status(base: Path, branch: str, thread_id: str) -> ThreadStatus:
+def thread_response_status(base: Path, thread_id: str) -> ThreadStatus:
     """Compute per-member status for the most recent king ask in a thread.
 
     States derived from concrete runtime signals:
@@ -621,28 +585,23 @@ def thread_response_status(base: Path, branch: str, thread_id: str) -> ThreadSta
 
     Only considers responses after the latest king message.
     """
-    meta = get_thread(base, branch, thread_id)
-    expected = {m for m in meta.members if m != "king"}
-    tdir = thread_dir(base, branch, thread_id)
+    tdir = thread_dir(base, thread_id)
+    return round_status(tdir, read_thread_meta(tdir), list_messages(tdir))
 
-    messages = list_messages(base, branch, thread_id)
 
-    # Find the most recent king message
-    last_ask_seq = 0
-    for msg in messages:
-        if msg.from_ == "king":
-            last_ask_seq = msg.sequence
-
-    # Classify each member's response
-    responded: set[str] = set()
+def round_status(tdir: Path, meta: ThreadMeta, messages: list[Message]) -> ThreadStatus:
+    """Only the last question and its recipients determine completion."""
+    question = next((m for m in reversed(messages) if m.from_ == "king"), None)
+    expected = set(meta.members) - {"king"}
+    if question and question.to != "all":
+        expected = {name.strip() for name in question.to.split(",")} - {"king", ""}
+    response_msgs = {
+        msg.from_: msg
+        for msg in messages
+        if msg.from_ in expected and (not question or msg.sequence > question.sequence)
+    }
+    responded = set(response_msgs)
     member_states: dict[str, MemberState] = {}
-
-    # First pass: check responses after the last ask
-    response_msgs: dict[str, Message] = {}
-    for msg in messages:
-        if msg.sequence > last_ask_seq and msg.from_ in expected:
-            responded.add(msg.from_)
-            response_msgs[msg.from_] = msg
 
     # Classify each expected member.
     # Explicit persisted status is authoritative.
@@ -661,7 +620,7 @@ def thread_response_status(base: Path, branch: str, thread_id: str) -> ThreadSta
             member_states[name] = MemberState(state=MEMBER_PENDING)
 
     return ThreadStatus(
-        thread_id=thread_id,
+        thread_id=meta.id,
         expected=expected,
         responded=responded,
         pending=expected - responded,
@@ -684,13 +643,7 @@ def format_thread_history(tdir: Path, target_member: str, suffix: str | None = N
     Returns:
         Formatted string with conversation history and instruction suffix.
     """
-    messages: list[Message] = []
-    for path in sorted(tdir.glob("[0-9][0-9][0-9][0-9]-*.md")):
-        try:
-            messages.append(parse_message(path))
-        except (ValueError, FileNotFoundError):
-            continue
-    messages.sort(key=lambda m: m.sequence)
+    messages = list_messages(tdir)
 
     default_suffix = (
         f"You are {target_member}. Read the full conversation above before responding.\n"
@@ -721,32 +674,3 @@ def format_thread_history(tdir: Path, target_member: str, suffix: str | None = N
     lines.append(tail)
 
     return "\n".join(lines)
-
-
-def list_messages(base: Path, branch: str, thread_id: str) -> list[Message]:
-    """List all messages in a thread, in sequential order.
-
-    Args:
-        base: Project root.
-        branch: Branch name.
-        thread_id: Thread ID.
-
-    Returns:
-        List of Message instances, sorted by sequence number.
-
-    Raises:
-        FileNotFoundError: If the thread doesn't exist.
-    """
-    tdir = thread_dir(base, branch, thread_id)
-    if not tdir.exists():
-        raise FileNotFoundError(f"Thread not found: {normalize_branch_name(thread_id)}")
-
-    messages: list[Message] = []
-    for path in sorted(tdir.glob("[0-9][0-9][0-9][0-9]-*.md")):
-        try:
-            messages.append(parse_message(path))
-        except (ValueError, FileNotFoundError):
-            continue
-
-    messages.sort(key=lambda m: m.sequence)
-    return messages

@@ -9,8 +9,16 @@ from importlib.resources import files
 from pathlib import Path
 
 from kingdom.codex_plugin import KINGDOM_PLUGIN_ENTRY, plugin_payloads, read_marketplace
-from kingdom.state import parse_context_last_seen
-from kingdom.ticket import Ticket, effective_resolution, read_ticket, validate_terminal_evidence
+from kingdom.state import git_worktrees, parse_context_last_seen
+from kingdom.ticket import (
+    ACTIVE_STATUSES,
+    Ticket,
+    bound_ticket_path,
+    effective_resolution,
+    read_ticket,
+    ticket_paths,
+    validate_terminal_evidence,
+)
 
 
 @dataclass(frozen=True)
@@ -25,11 +33,58 @@ class DoctorIssue:
 
 
 def ticket_files(base: Path) -> list[Path]:
-    root = base / ".kd"
-    paths = list(root.glob("branches/*/tickets/*.md"))
-    paths.extend(root.glob("backlog/tickets/*.md"))
-    paths.extend(root.glob("archive/*/tickets/*.md"))
-    return sorted(set(paths))
+    return sorted(path for _, path in ticket_paths(base))
+
+
+def compare_worktree_ticket(path: Path, original: Path) -> DoctorIssue | None:
+    """Check one linked copy without requiring valid ticket frontmatter."""
+    try:
+        if not original.exists():
+            code = "worktree.ticket_only"
+            message = f"No matching file in the main checkout at {original}."
+        elif not path.is_file() or not original.is_file():
+            code = "worktree.unreadable"
+            message = f"Expected regular files here and at {original}."
+        elif path.read_bytes() != original.read_bytes():
+            code = "worktree.ticket_differs"
+            message = f"Content differs from {original}."
+        else:
+            return None
+    except OSError as exc:
+        code = "worktree.unreadable"
+        message = f"Could not compare ticket files: {exc}."
+    return DoctorIssue(
+        code=code,
+        path=str(path),
+        message=message,
+        repair="Back up this file and bring any edits you need into the main checkout before removing the worktree.",
+    )
+
+
+def worktree_ticket_issues(base: Path) -> list[DoctorIssue]:
+    """Compare files by relative path, including ignored tickets and duplicate legacy IDs."""
+    if not (base / ".git").exists() and not (base / "HEAD").is_file():
+        return []  # Exported ticket collection outside Git.
+
+    issues = []
+    try:
+        trees = git_worktrees(base)
+        main = next(trees)
+        for tree in trees:
+            for path in ticket_files(tree):
+                issue = compare_worktree_ticket(path, main / path.relative_to(tree))
+                if issue:
+                    issues.append(issue)
+    except (OSError, ValueError) as exc:
+        issues.append(
+            DoctorIssue(
+                code="worktree.scan_failed",
+                path=str(base),
+                message=f"Could not check all linked worktrees: {exc}",
+                repair="Check Git and filesystem access, then rerun `kd doctor` before removing worktrees.",
+            )
+        )
+    return issues
 
 
 def read_valid_tickets(paths: list[Path]) -> list[tuple[Ticket, Path]]:
@@ -59,46 +114,9 @@ def ticket_issues(base: Path) -> list[DoctorIssue]:
     return issues
 
 
-def binding_issues(base: Path) -> list[DoctorIssue]:
-    issues = []
-    exact_assignments: dict[str, list[str]] = {}
-    for ticket, _ in read_valid_tickets(ticket_files(base)):
-        if ticket.status != "in_progress" or ticket.assignee in (None, "hand", "peasant"):
-            continue
-        exact_assignments.setdefault(ticket.assignee, []).append(ticket.id)
-    for assignee, ticket_ids in sorted(exact_assignments.items()):
-        if len(ticket_ids) < 2:
-            continue
-        choices = ", ".join(sorted(ticket_ids))
-        issues.append(
-            DoctorIssue(
-                code="binding.exact_ambiguous",
-                path=".kd",
-                message=f"Execution context {assignee} is assigned to multiple active tickets: {choices}.",
-                repair=(
-                    "Decide which ticket the context owns, then from that exact session run "
-                    "`kd tk start <id>` and explicitly defer or close stale extras."
-                ),
-            )
-        )
-    return issues
-
-
 def context_ticket_path(base: Path, context: dict) -> Path | None:
-    ticket_id = context.get("ticket_id")
-    location = context.get("location")
-    if not isinstance(ticket_id, str) or not ticket_id:
-        return None
-
-    if location == "backlog":
-        tickets_dir = base / ".kd" / "backlog" / "tickets"
-    elif isinstance(location, str) and location.startswith("archive:"):
-        tickets_dir = base / ".kd" / "archive" / location.removeprefix("archive:") / "tickets"
-    elif isinstance(location, str) and location.startswith("branch:"):
-        tickets_dir = base / ".kd" / "branches" / location.removeprefix("branch:") / "tickets"
-    else:
-        return None
-    return tickets_dir / f"{ticket_id}.md"
+    result = bound_ticket_path(base, context)
+    return result[1] if result else None
 
 
 def ticket_from_context(base: Path, context: dict) -> tuple[Ticket, Path] | None:
@@ -146,9 +164,9 @@ def move_aside_repair(base: Path, path: Path) -> str:
     return f"After confirming the session is inactive, run `mv -n {source} {destination}`."
 
 
-def binding_mismatch_repair(base: Path, path: Path, ticket: Ticket, context_id: str) -> str:
-    if ticket.status == "in_progress" and ticket.assignee in (None, "hand", context_id):
-        return f"After confirming this session owns the ticket, run `kd tk start {ticket.id}`."
+def binding_mismatch_repair(base: Path, path: Path, ticket: Ticket) -> str:
+    if ticket.status == "in_progress":
+        return f"To resume work in this session, run `kd tk start {ticket.id}`."
     return move_aside_repair(base, path)
 
 
@@ -201,7 +219,7 @@ def execution_context_issues(base: Path) -> list[DoctorIssue]:
                             f"Context {context['context_id']} records a stale location for {ticket.id}; "
                             f"the ticket is at {actual_path.relative_to(base)}."
                         ),
-                        repair=binding_mismatch_repair(base, path, ticket, context["context_id"]),
+                        repair=binding_mismatch_repair(base, path, ticket),
                     )
                 )
                 continue
@@ -219,19 +237,14 @@ def execution_context_issues(base: Path) -> list[DoctorIssue]:
             continue
 
         ticket, _ = resolved
-        parent = context.get("parent_agent_id")
-        shared_with_parent = context.get("role") == "subagent" and parent == ticket.assignee
-        if ticket.status == "in_progress" and (ticket.assignee == context["context_id"] or shared_with_parent):
+        if ticket.status in ACTIVE_STATUSES:
             continue
         issues.append(
             DoctorIssue(
                 code="binding.mismatch",
                 path=relative,
-                message=(
-                    f"Context {context['context_id']} claims {ticket.id}, but the ticket is "
-                    f"{ticket.status} and assigned to {ticket.assignee or 'nobody'}."
-                ),
-                repair=binding_mismatch_repair(base, path, ticket, context["context_id"]),
+                message=(f"Context {context['context_id']} references {ticket.id}, but the ticket is {ticket.status}."),
+                repair=binding_mismatch_repair(base, path, ticket),
             )
         )
     return issues

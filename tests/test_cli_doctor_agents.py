@@ -22,8 +22,8 @@ def test_doctor_checks_only_agents_used_by_config(tmp_path: Path) -> None:
     config = {
         "agents": {"cursor-worker": {"backend": "cursor"}},
         "council": {"members": ["cursor-worker"], "review_members": ["cursor-worker"]},
-        "peasant": {"agent": "cursor-worker"},
-        "lord": {"agent": "cursor-worker"},
+        "peasant": {"agent": "claude"},
+        "lord": {"agent": "codex"},
     }
     (kd_dir / "config.json").write_text(json.dumps(config))
 

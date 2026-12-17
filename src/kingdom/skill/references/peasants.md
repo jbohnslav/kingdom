@@ -1,1 +1,0 @@
-../../../../skills/kingdom/references/peasants.md
