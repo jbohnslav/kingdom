@@ -22,8 +22,17 @@ from kingdom.doctor import (
     host_install_issues,
     resolution_issues,
     ticket_issues,
+    worktree_ticket_issues,
 )
-from kingdom.state import prune_stale_execution_contexts
+from kingdom.state import (
+    ProjectRootNotFoundError,
+    flock,
+    project_checkout,
+    prune_stale_execution_contexts,
+    runtime_root,
+    state_root,
+    write_json,
+)
 
 from .config import (
     check_agent_model,
@@ -33,7 +42,7 @@ from .config import (
     get_doctor_checks,
 )
 from .council import council_app
-from .display import styled_echo
+from .display import print_error, styled_echo
 from .helpers import install_skill, require_project_root
 from .hook import hook_app
 from .plugin import activate_codex_plugin, plugin_app
@@ -114,6 +123,39 @@ app.add_typer(ticket_app, name="tk", hidden=True)  # Alias for muscle memory
 # ---------------------------------------------------------------------------
 
 
+def check_worktree_upgrade(base: Path) -> None:
+    """Run the 2.0 check once across Hands, even if there is nothing to report."""
+    # A 1.x repository may have tickets only in linked trees. Don't create .kd on a read.
+    git_dir = base / ".git"
+    if not git_dir.exists() and (base / "HEAD").is_file() and (base / "objects").is_dir():
+        git_dir = base  # Bare repository with linked worktrees.
+    if not state_root(base).is_dir() and not (git_dir / "worktrees").is_dir():
+        return
+    cache = git_dir / "kingdom" if git_dir.is_dir() else runtime_root(base)
+    marker = cache / "worktree-upgrade-2.json"
+    if marker.exists():
+        return
+    try:
+        with flock(marker.with_suffix(".json.lock")):
+            if marker.exists():
+                return
+            issues = worktree_ticket_issues(base)
+            if issues:
+                if any(issue.code == "worktree.scan_failed" for issue in issues):
+                    message = "Kingdom could not check all linked worktrees for ticket edits."
+                else:
+                    files = "file" if len(issues) == 1 else "files"
+                    message = f"Review {len(issues)} ticket {files} in linked worktrees for edits missing from the main checkout."
+                styled_echo(
+                    f"Warning: {message} Run `kd doctor` before removing worktrees. Git can delete ignored files silently.",
+                    fg=typer.colors.YELLOW,
+                    err=True,
+                )
+            write_json(marker, {"checked": True})
+    except OSError as exc:
+        typer.echo(f"Warning: Could not record the worktree check ({exc}). Run `kd doctor` before removal.", err=True)
+
+
 @app.command(help="Show active projects, progress and concurrent agent sessions across the repository.")
 def status(
     output_json: Annotated[bool, typer.Option("--json", help="Output as JSON.")] = False,
@@ -122,7 +164,13 @@ def status(
 ) -> None:
     from kingdom.overview import project_overview, render_overview
 
-    base = require_project_root()
+    base = require_project_root(allow_uninitialized=True)
+    if not output_json:
+        # The process upgrading from 1.x still runs the old CLI, possibly outside this repository.
+        check_worktree_upgrade(base)
+    if not state_root(base).is_dir():
+        print_error('No .kd/ directory found in the main checkout. Run kd tk create "Title" first.')
+        raise typer.Exit(code=1)
     stale_after = timedelta(hours=stale_hours)
     pruned = prune_stale_execution_contexts(base, stale_after=stale_after) if prune_stale else []
     data = project_overview(base, stale_after)
@@ -159,6 +207,14 @@ def update() -> None:
 
     if upgrade_ok:
         styled_echo(f"  ✓ {upgrade_output or 'already up to date'}", fg=typer.colors.GREEN)
+        try:
+            base = project_checkout()
+        except ProjectRootNotFoundError:
+            pass  # Global tool upgrades also work outside a Kingdom project.
+        except ValueError as exc:
+            typer.echo(f"Warning: {exc} Run `kd doctor` before removing worktrees.", err=True)
+        else:
+            check_worktree_upgrade(base)
     else:
         styled_echo(f"  ✗ {upgrade_output}", fg=typer.colors.RED)
 
@@ -212,7 +268,7 @@ def doctor(
     """Validate config, runtime state, ticket closures, and host installs."""
     from kingdom.config import config_source_path, load_config
 
-    base = require_project_root()
+    base = require_project_root(allow_uninitialized=True)
     has_issues = False
 
     # 1. Config validation
@@ -296,9 +352,10 @@ def doctor(
 
     contexts = execution_context_issues(base)
     tickets = ticket_issues(base)
+    worktrees = worktree_ticket_issues(base)
     resolutions = resolution_issues(base)
     host_installs = host_install_issues(base, Path.home())
-    state_issues = [*contexts, *tickets, *resolutions, *host_installs]
+    state_issues = [*contexts, *tickets, *worktrees, *resolutions, *host_installs]
     if state_issues:
         has_issues = True
 
@@ -311,6 +368,7 @@ def doctor(
                     "agents": cli_results,
                     "contexts": [issue.to_dict() for issue in contexts],
                     "tickets": [issue.to_dict() for issue in tickets],
+                    "worktrees": [issue.to_dict() for issue in worktrees],
                     "resolutions": [issue.to_dict() for issue in resolutions],
                     "host_installs": [issue.to_dict() for issue in host_installs],
                 },
@@ -368,6 +426,7 @@ def doctor(
         doctor_sections = (
             ("Contexts", contexts),
             ("Tickets", tickets),
+            ("Linked worktree tickets", worktrees),
             ("Ticket resolutions", resolutions),
             ("Host integrations", host_installs),
         )

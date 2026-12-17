@@ -15,11 +15,23 @@ to guess. Review the files and their references before resolving duplicates.
 Linked worktrees always use the main checkout for tickets and activity.
 Inside a Git repository, a nested `.kd/` directory no longer selects a
 separate project. In a bare repository with linked worktrees, the shared
-directory is under the bare repository.
-Kingdom leaves any separate copies alone. Check for work saved only in a
-linked copy before removing that worktree. Use `kd tk find <id>` to locate
-the file to edit. Tracked ticket changes appear in the main checkout and
-can be committed there separately.
+directory is under the bare repository. Use `kd tk find <id>` to locate the
+file to edit. Commit tracked ticket changes from the main checkout.
+
+**Before removing a linked worktree, run `kd doctor`.** Git can silently
+delete ignored tickets when it removes a worktree. Under “Linked worktree
+tickets”, Doctor lists files missing from the main checkout or differing
+at the same relative path. Back up these files and bring over edits you
+need. Kingdom never merges or deletes these copies during upgrade.
+
+Kingdom 2.0 checks once per repository during `kd update` or on the first
+plain `kd status` if you upgraded with 1.x or outside the repository.
+The check records completion in the Git directory under `kingdom/`
+(`.git/kingdom/` in a standard checkout), falling back to `.kd/runtime/`
+for other layouts. Ticket commands and `kd status --json`
+skip the check. Both `kd doctor` and `kd doctor --json` repeat it without
+writing files, even if only a linked worktree has tickets. The JSON report
+lists findings under `worktrees`.
 
 New tickets live under `.kd/tickets/`. Existing ignore rules stay in place.
 Fresh projects ignore tickets by default. To track them, remove `tickets/`

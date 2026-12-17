@@ -31,6 +31,19 @@ def create(*args: str) -> str:
     return Path(kd("tk", "create", *args).splitlines()[-1]).stem
 
 
+def test_linked_worktree_preserves_carriage_return_in_main_path(tmp_path: Path) -> None:
+    from kingdom.state import project_checkout
+
+    main = tmp_path / "main\rcheckout"
+    main.mkdir()
+    linked = tmp_path / "linked"
+    git(main, "init", "-b", "main")
+    git(main, "commit", "--allow-empty", "-m", "init")
+    git(main, "worktree", "add", "-b", "other", str(linked))
+
+    assert project_checkout(linked) == main.resolve()
+
+
 def test_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     main = tmp_path / "main"
@@ -98,6 +111,80 @@ def fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     git(tmp_path, "init", "-b", "main")
     return tmp_path
+
+
+def test_upgrade_finds_tickets_even_without_main_store(fresh: Path) -> None:
+    git(fresh, "commit", "--allow-empty", "-m", "init")
+    linked = fresh / "linked"
+    git(fresh, "worktree", "add", "-b", "other", str(linked))
+    ticket = linked / ".kd/tickets/abc1234.md"
+    ticket.parent.mkdir(parents=True)
+    ticket.write_text("Only copy")
+    runner = CliRunner()
+    first = runner.invoke(app, ["status"])
+    assert "1 ticket file" in first.stderr and "kd doctor" in first.stderr
+    assert "kd doctor" not in runner.invoke(app, ["status"]).stderr
+    with patch("kingdom.cli.get_doctor_checks", return_value=[]):
+        report = runner.invoke(app, ["doctor", "--json"])
+    assert json.loads(report.stdout)["worktrees"][0]["path"] == str(ticket)
+    assert not (fresh / ".kd").exists()
+    assert ticket.read_text() == "Only copy"
+
+
+def test_upgrade_warns_once_and_doctor_rechecks_linked_copies(fresh: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kingdom.state import ensure_base_layout
+    from kingdom.ticket import Ticket, write_ticket
+
+    ensure_base_layout(fresh)
+    git(fresh, "commit", "--allow-empty", "-m", "init")
+    linked = fresh / "other checkout"
+    git(fresh, "worktree", "add", "-b", "other", str(linked))
+    (linked / ".gitignore").write_text(".kd/\n")
+    same = Path(".kd/backlog/tickets/aaaa.md")
+    changed = Path(".kd/branches/feature/tickets/aaaa.md")
+    missing = Path(".kd/archive/old/tickets/bbbb.md")
+    for relative in [same, changed]:
+        write_ticket(Ticket(id="aaaa", title="Original", status="open"), fresh / relative)
+        (linked / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(fresh / relative, linked / relative)
+    (linked / changed).write_text("Local edits")
+    (linked / missing).parent.mkdir(parents=True)
+    (linked / missing).write_text("Only copy")
+    git(linked, "check-ignore", str(missing))
+    runner = CliRunner()
+    monkeypatch.chdir(linked)
+    with patch("kingdom.cli.worktree_ticket_issues") as scan:
+        json.loads(kd("status", "--json"))
+        kd("tk", "ls")
+        scan.assert_not_called()
+    first = runner.invoke(app, ["status"])
+    assert first.exit_code == 0, first.output
+    assert "2 ticket files" in first.stderr and "kd doctor" in first.stderr
+    monkeypatch.chdir(fresh)
+    with patch("kingdom.cli.worktree_ticket_issues") as scan:
+        assert "kd doctor" not in runner.invoke(app, ["status"]).output
+        scan.assert_not_called()
+
+    def snapshot() -> dict[Path, bytes]:
+        return {p: p.read_bytes() for tree in [fresh, linked] for p in (tree / ".kd").rglob("*") if p.is_file()}
+
+    with (
+        patch("kingdom.cli.get_doctor_checks", return_value=[]),
+        patch("kingdom.cli.host_install_issues", return_value=[]),
+    ):
+        before = snapshot()
+        human = runner.invoke(app, ["doctor"])
+        machine = runner.invoke(app, ["doctor", "--json"])
+        assert human.exit_code == machine.exit_code == 1
+        assert str(linked / missing) in human.stdout and str(fresh / changed) in human.stdout
+        assert {issue["path"]: issue["code"] for issue in json.loads(machine.stdout)["worktrees"]} == {
+            str(linked / changed): "worktree.ticket_differs",
+            str(linked / missing): "worktree.ticket_only",
+        }
+        assert snapshot() == before
+        shutil.copyfile(fresh / changed, linked / changed)
+        (linked / missing).unlink()
+        assert json.loads(kd("doctor", "--json"))["worktrees"] == []
 
 
 def test_in_place_lifecycle_and_shared_focus(fresh: Path) -> None:

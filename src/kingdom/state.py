@@ -66,6 +66,24 @@ class ProjectRootNotFoundError(ValueError):
     """No Kingdom state could be discovered from the invocation context."""
 
 
+def git_worktrees(directory: Path) -> Iterator[Path]:
+    """Yield Git's main checkout first, preserving path bytes including newlines."""
+    try:
+        result = subprocess.run(
+            ["git", "worktree", "list", "--porcelain", "-z"],
+            cwd=directory,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Cannot list Git worktrees: {exc}") from exc
+    if result.returncode or not result.stdout.startswith(b"worktree "):
+        raise ValueError("Cannot locate the main Git checkout. Set KD_BASE explicitly.")
+    for record in result.stdout.split(b"\0"):
+        if record.startswith(b"worktree "):
+            yield Path(os.fsdecode(record.removeprefix(b"worktree ")))
+
+
 def project_checkout(cwd: Path | None = None) -> Path:
     """Choose the main checkout even when a linked tree contains a copy of .kd."""
     explicit = os.environ.get("KD_BASE")
@@ -79,21 +97,7 @@ def project_checkout(cwd: Path | None = None) -> Path:
     for directory in (here, *here.parents):
         marker = directory / ".git"
         if marker.is_file():
-            # Git lists the main worktree first. Never inspect the other trees' tickets.
-            try:
-                result = subprocess.run(
-                    ["git", "worktree", "list", "--porcelain", "-z"],
-                    cwd=directory,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ValueError(f"Cannot locate the main Git checkout: {exc}") from exc
-            first = result.stdout.partition("\0")[0]
-            if result.returncode or not first.startswith("worktree "):
-                raise ValueError("Cannot locate the main Git checkout. Set KD_BASE explicitly.")
-            return Path(first.removeprefix("worktree ")).resolve()
+            return next(git_worktrees(directory)).resolve()
         if marker.is_dir():
             return directory
     # Non-Git fixtures and exported collections can still be read.

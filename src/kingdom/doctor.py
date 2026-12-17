@@ -9,7 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from kingdom.codex_plugin import KINGDOM_PLUGIN_ENTRY, plugin_payloads, read_marketplace
-from kingdom.state import parse_context_last_seen
+from kingdom.state import git_worktrees, parse_context_last_seen
 from kingdom.ticket import (
     ACTIVE_STATUSES,
     Ticket,
@@ -34,6 +34,57 @@ class DoctorIssue:
 
 def ticket_files(base: Path) -> list[Path]:
     return sorted(path for _, path in ticket_paths(base))
+
+
+def compare_worktree_ticket(path: Path, original: Path) -> DoctorIssue | None:
+    """Check one linked copy without requiring valid ticket frontmatter."""
+    try:
+        if not original.exists():
+            code = "worktree.ticket_only"
+            message = f"No matching file in the main checkout at {original}."
+        elif not path.is_file() or not original.is_file():
+            code = "worktree.unreadable"
+            message = f"Expected regular files here and at {original}."
+        elif path.read_bytes() != original.read_bytes():
+            code = "worktree.ticket_differs"
+            message = f"Content differs from {original}."
+        else:
+            return None
+    except OSError as exc:
+        code = "worktree.unreadable"
+        message = f"Could not compare ticket files: {exc}."
+    return DoctorIssue(
+        code=code,
+        path=str(path),
+        message=message,
+        repair="Back up this file and bring any edits you need into the main checkout before removing the worktree.",
+    )
+
+
+def worktree_ticket_issues(base: Path) -> list[DoctorIssue]:
+    """Compare files by relative path, including ignored tickets and duplicate legacy IDs."""
+    if not (base / ".git").exists() and not (base / "HEAD").is_file():
+        return []  # Exported ticket collection outside Git.
+
+    issues = []
+    try:
+        trees = git_worktrees(base)
+        main = next(trees)
+        for tree in trees:
+            for path in ticket_files(tree):
+                issue = compare_worktree_ticket(path, main / path.relative_to(tree))
+                if issue:
+                    issues.append(issue)
+    except (OSError, ValueError) as exc:
+        issues.append(
+            DoctorIssue(
+                code="worktree.scan_failed",
+                path=str(base),
+                message=f"Could not check all linked worktrees: {exc}",
+                repair="Check Git and filesystem access, then rerun `kd doctor` before removing worktrees.",
+            )
+        )
+    return issues
 
 
 def read_valid_tickets(paths: list[Path]) -> list[tuple[Ticket, Path]]:

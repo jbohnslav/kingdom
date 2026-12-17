@@ -614,6 +614,25 @@ class TestProjectRootDiscovery:
 class TestUpdate:
     """Tests for the kd update command."""
 
+    @pytest.mark.parametrize("has_edits", [True, False])
+    def test_upgrade_check_runs_once_even_if_clean(self, has_edits: bool) -> None:
+        from kingdom.doctor import DoctorIssue
+
+        issues = [DoctorIssue("worktree.ticket_only", "Missing ticket", "Back up the file")] if has_edits else []
+        with (
+            patch("kingdom.cli.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "Updated", "")),
+            patch("kingdom.cli.install_skill", return_value="refreshed"),
+            patch("kingdom.cli.codex_plugin_install_detected", return_value=False),
+            patch("kingdom.cli.worktree_ticket_issues", return_value=issues) as scan,
+        ):
+            first = runner.invoke(app, ["update"])
+            again = runner.invoke(app, ["update"])
+            status = runner.invoke(app, ["status"])
+        assert first.exit_code == again.exit_code == status.exit_code == 0
+        assert ("kd doctor" in first.stderr) == has_edits
+        assert "kd doctor" not in again.stderr + status.stderr
+        scan.assert_called_once()
+
     def test_update_success(self) -> None:
         """kd update upgrades CLI and refreshes skill files."""
         mock_result = MagicMock()

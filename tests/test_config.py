@@ -421,10 +421,10 @@ class TestLoadConfig:
         with patch(
             "kingdom.state.subprocess.run",
             return_value=subprocess.CompletedProcess(
-                ["git", "worktree", "list", "--porcelain"],
+                ["git", "worktree", "list", "--porcelain", "-z"],
                 0,
-                stdout=worktrees.replace("\n", "\0"),
-                stderr="",
+                stdout=worktrees.replace("\n", "\0").encode(),
+                stderr=b"",
             ),
         ):
             primary_cfg = load_config(primary)
@@ -448,10 +448,10 @@ class TestLoadConfig:
         (linked / ".kd").mkdir()
 
         unavailable = subprocess.CompletedProcess(
-            ["git", "worktree", "list", "--porcelain"],
+            ["git", "worktree", "list", "--porcelain", "-z"],
             1,
-            stdout="",
-            stderr="git unavailable",
+            stdout=b"",
+            stderr=b"git unavailable",
         )
         with (
             patch("kingdom.state.subprocess.run", return_value=unavailable),
@@ -480,10 +480,10 @@ class TestLoadConfig:
             patch(
                 "kingdom.state.subprocess.run",
                 return_value=subprocess.CompletedProcess(
-                    ["git", "worktree", "list", "--porcelain"],
+                    ["git", "worktree", "list", "--porcelain", "-z"],
                     0,
-                    stdout=worktrees.replace("\n", "\0"),
-                    stderr="",
+                    stdout=worktrees.replace("\n", "\0").encode(),
+                    stderr=b"",
                 ),
             ),
         ):

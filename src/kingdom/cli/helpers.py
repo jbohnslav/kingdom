@@ -13,7 +13,7 @@ from typing import Literal
 
 import typer
 
-from kingdom.state import find_project_root
+from kingdom.state import find_project_root, project_checkout
 from kingdom.ticket import AmbiguousTicketMatch, TicketMatch, find_ticket
 
 from .display import print_error
@@ -65,10 +65,10 @@ def resolve_ticket_or_exit(
     return result
 
 
-def require_project_root() -> Path:
+def require_project_root(*, allow_uninitialized: bool = False) -> Path:
     """Find the project root or exit with a clear error."""
     try:
-        return find_project_root()
+        return project_checkout() if allow_uninitialized else find_project_root()
     except ValueError as exc:
         print_error(str(exc))
         raise typer.Exit(code=1) from None

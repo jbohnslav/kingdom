@@ -315,6 +315,7 @@ def test_kd_update_refreshes_an_existing_codex_plugin(tmp_path: Path) -> None:
     install_codex_plugin(tmp_path)
     upgrade = type("Completed", (), {"returncode": 0, "stdout": "Nothing to upgrade", "stderr": ""})()
     with (
+        runner.isolated_filesystem(),
         patch("kingdom.cli.Path.home", return_value=tmp_path),
         patch("kingdom.cli.subprocess.run", return_value=upgrade),
         patch("kingdom.cli.install_skill", return_value="refreshed"),
