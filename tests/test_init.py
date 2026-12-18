@@ -163,7 +163,7 @@ def test_install_skill_target_removes_unmodified_retired_files(tmp_path: Path) -
 
     status, note = install_skill_target(target, next_files)
 
-    assert (status, note) == ("updated", "managed files refreshed")
+    assert (status, note) == ("updated", "removed references/retired.md")
     assert not (target / "references" / "retired.md").exists()
     assert read_skill_manifest(target / SKILL_MANIFEST) == {"SKILL.md": content_hash(next_files["SKILL.md"])}
 
@@ -181,7 +181,7 @@ def test_install_skill_target_preserves_modified_retired_files(tmp_path: Path) -
 
     status, note = install_skill_target(target, next_files)
 
-    assert (status, note) == ("updated", "managed files refreshed")
+    assert (status, note) == ("updated", "updated SKILL.md\nkept locally edited references/retired.md")
     assert (target / "SKILL.md").read_bytes() == next_files["SKILL.md"]
     assert retired.read_bytes() == b"user customization\n"
     assert read_skill_manifest(target / SKILL_MANIFEST) == {"SKILL.md": content_hash(next_files["SKILL.md"])}
