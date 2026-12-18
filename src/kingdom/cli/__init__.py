@@ -7,14 +7,12 @@ Usage example:
 from __future__ import annotations
 
 import json
-import subprocess
 from datetime import timedelta
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
-from rich.panel import Panel
 
 from kingdom.codex_plugin import codex_plugin_install_detected, install_codex_plugin, package_version
 from kingdom.doctor import (
@@ -47,6 +45,7 @@ from .helpers import install_skill, require_project_root
 from .hook import hook_app
 from .plugin import activate_codex_plugin, plugin_app
 from .ticket import ticket_app
+from .upgrade import upgrade_cli
 
 # ---------------------------------------------------------------------------
 # Main app
@@ -123,22 +122,22 @@ app.add_typer(ticket_app, name="tk", hidden=True)  # Alias for muscle memory
 # ---------------------------------------------------------------------------
 
 
-def check_worktree_upgrade(base: Path) -> None:
+def check_worktree_upgrade(base: Path) -> str:
     """Run the 2.0 check once across Hands, even if there is nothing to report."""
     # A 1.x repository may have tickets only in linked trees. Don't create .kd on a read.
     git_dir = base / ".git"
     if not git_dir.exists() and (base / "HEAD").is_file() and (base / "objects").is_dir():
         git_dir = base  # Bare repository with linked worktrees.
     if not state_root(base).is_dir() and not (git_dir / "worktrees").is_dir():
-        return
+        return "No Kingdom project or linked worktrees here."
     cache = git_dir / "kingdom" if git_dir.is_dir() else runtime_root(base)
     marker = cache / "worktree-upgrade-2.json"
     if marker.exists():
-        return
+        return "Linked worktrees already checked. No rescan."
     try:
         with flock(marker.with_suffix(".json.lock")):
             if marker.exists():
-                return
+                return "Linked worktrees already checked. No rescan."
             issues = worktree_ticket_issues(base)
             if issues:
                 if any(issue.code == "worktree.scan_failed" for issue in issues):
@@ -152,8 +151,10 @@ def check_worktree_upgrade(base: Path) -> None:
                     err=True,
                 )
             write_json(marker, {"checked": True})
+            return "Review the worktree warning above." if issues else "No differing or missing linked tickets found."
     except OSError as exc:
         typer.echo(f"Warning: Could not record the worktree check ({exc}). Run `kd doctor` before removal.", err=True)
+        return "Worktree check incomplete."
 
 
 @app.command(help="Show active projects, progress and concurrent agent sessions across the repository.")
@@ -182,82 +183,42 @@ def status(
         typer.echo(render_overview(data))
 
 
-@app.command(help="Upgrade the CLI and refresh installed agent integrations.")
+@app.command(help="Install the newest CLI available to uv and refresh managed skills and the Codex plugin.")
 def update() -> None:
-    """Upgrade the CLI, refresh skills, and update an existing Codex plugin."""
-    console = Console()
-
-    # Step 1: uv tool upgrade kingdom-cli
-    typer.echo("Upgrading kingdom-cli...")
+    """Only refresh integrations after verifying the new installation."""
     try:
-        result = subprocess.run(
-            ["uv", "tool", "upgrade", "kingdom-cli"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        upgrade_ok = result.returncode == 0
-        upgrade_output = result.stdout.strip() or result.stderr.strip()
-    except FileNotFoundError:
-        upgrade_ok = False
-        upgrade_output = "uv not found — install it first (https://docs.astral.sh/uv/)"
-    except subprocess.TimeoutExpired:
-        upgrade_ok = False
-        upgrade_output = "uv tool upgrade timed out"
+        installed = upgrade_cli()
+    except (OSError, RuntimeError) as exc:
+        print_error(f"CLI update failed: {exc}")
+        typer.echo("Skipped skill and plugin refresh. Check `uv tool list --show-paths`.", err=True)
+        raise typer.Exit(code=1) from None
 
-    if upgrade_ok:
-        styled_echo(f"  ✓ {upgrade_output or 'already up to date'}", fg=typer.colors.GREEN)
-        try:
-            base = project_checkout()
-        except ProjectRootNotFoundError:
-            pass  # Global tool upgrades also work outside a Kingdom project.
-        except ValueError as exc:
-            typer.echo(f"Warning: {exc} Run `kd doctor` before removing worktrees.", err=True)
-        else:
-            check_worktree_upgrade(base)
+    try:
+        base = project_checkout()
+    except ProjectRootNotFoundError:
+        typer.echo("Tickets: outside a project. Run `kd status` in each repository.")
+    except ValueError as exc:
+        typer.echo(f"Warning: {exc} Run `kd doctor` before removing worktrees.", err=True)
     else:
-        styled_echo(f"  ✗ {upgrade_output}", fg=typer.colors.RED)
+        typer.echo(f"Tickets: existing files stay in place. {check_worktree_upgrade(base)}")
 
-    # Step 2: refresh skill files
-    typer.echo("Refreshing skill files...")
-    skill_status = install_skill()
-    if skill_status == "refreshed":
-        styled_echo("  ✓ Skill files refreshed", fg=typer.colors.GREEN)
-    elif skill_status == "skipped":
-        styled_echo("  ○ Skipped (dev symlink)", fg=typer.colors.YELLOW)
-    else:
-        styled_echo("  ✗ Skill refresh failed (see warning above)", fg=typer.colors.RED)
-
-    # Step 3: refresh Codex plugin only when the user already configured it.
+    typer.echo("Skill files:")
+    skill_status = install_skill(bundle=installed.package / "skill")
     plugin_status = "not configured"
-    plugin_ok = True
     if codex_plugin_install_detected(Path.home()):
-        typer.echo("Refreshing Codex plugin...")
         try:
-            plugin_result = install_codex_plugin(Path.home())
-            plugin_ok, plugin_message = activate_codex_plugin(plugin_result.marketplace_name)
+            result = install_codex_plugin(Path.home(), package=installed.package, version=installed.version)
+            if result.changed_files:
+                typer.echo(f"  Codex plugin files updated: {', '.join(result.changed_files)}")
+            ok, message = activate_codex_plugin(result.marketplace_name)
+            if not ok:
+                raise RuntimeError(message)
+            plugin_status = result.status
         except (OSError, RuntimeError, ValueError) as exc:
-            plugin_ok = False
-            plugin_message = str(exc)
-        if plugin_ok:
-            plugin_status = plugin_result.status
-            styled_echo(f"  ✓ Codex plugin {plugin_status}", fg=typer.colors.GREEN)
-        else:
             plugin_status = "failed"
-            styled_echo(f"  ✗ {plugin_message}", fg=typer.colors.RED)
-
-    # Summary
-    typer.echo()
-    upgrade_summary = "upgraded" if upgrade_ok else "failed"
-    console.print(
-        Panel(
-            f"CLI: {upgrade_summary}  |  Skills: {skill_status}  |  Codex plugin: {plugin_status}",
-            title="[bold]kd update[/bold]",
-            border_style="green" if upgrade_ok else "yellow",
-        )
-    )
-
-    if not upgrade_ok or skill_status == "failed" or not plugin_ok:
+            print_error(f"Codex plugin refresh failed: {exc}")
+    typer.echo(f"Skills: {skill_status}  |  Codex plugin: {plugin_status}")
+    if skill_status == "failed" or plugin_status == "failed":
         raise typer.Exit(code=1)
 
 

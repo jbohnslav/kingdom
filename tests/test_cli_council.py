@@ -655,7 +655,7 @@ def patch_async_dispatch():
 
 def enter_async_patches(stack):
     """Enter Popen patch, return mock_popen."""
-    mock_popen = stack.enter_context(patch("kingdom.cli.subprocess.Popen"))
+    mock_popen = stack.enter_context(patch("kingdom.cli.council.subprocess.Popen"))
     return mock_popen
 
 

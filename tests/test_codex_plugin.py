@@ -313,17 +313,19 @@ def test_cli_codex_status_is_read_only(tmp_path: Path) -> None:
 
 def test_kd_update_refreshes_an_existing_codex_plugin(tmp_path: Path) -> None:
     install_codex_plugin(tmp_path)
-    upgrade = type("Completed", (), {"returncode": 0, "stdout": "Nothing to upgrade", "stderr": ""})()
+    from kingdom.cli.upgrade import InstalledCLI
+    from kingdom.codex_plugin import package_version
+
+    upgrade = InstalledCLI(package_version(), Path(__file__).parents[1] / "src/kingdom")
     with (
         runner.isolated_filesystem(),
         patch("kingdom.cli.Path.home", return_value=tmp_path),
-        patch("kingdom.cli.subprocess.run", return_value=upgrade),
+        patch("kingdom.cli.upgrade_cli", return_value=upgrade),
         patch("kingdom.cli.install_skill", return_value="refreshed"),
         patch("kingdom.cli.activate_codex_plugin", return_value=(True, "Installed kingdom")) as activate,
     ):
         result = runner.invoke(app, ["update"])
 
     assert result.exit_code == 0
-    assert "Codex plugin unchanged" in result.output
     assert "Codex plugin: unchanged" in result.output
     activate.assert_called_once_with("personal")

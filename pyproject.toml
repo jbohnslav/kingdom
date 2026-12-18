@@ -1,6 +1,6 @@
 [project]
 name = "kingdom-cli"
-version = "2.0.0"
+version = "2.0.1"
 description = "Markdown project tracking for concurrent coding agents, with interactive Council review."
 readme = "README.md"
 requires-python = ">=3.11"
