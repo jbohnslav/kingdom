@@ -62,33 +62,31 @@ def upgrade_cli() -> InstalledCLI:
     # The previous CLI can fail during Typer registration, even for --version.
     tools = run_update_command("uv", "tool", "list")
     match = re.search(r"^kingdom-cli v(\S+)", tools, re.MULTILINE)
-    previous = match.group(1) if match else None
-    minimum = package_version()
-    if previous:
-        minimum = max(previous, minimum, key=release_number)
+    if not match:
+        raise RuntimeError(
+            "uv does not manage kingdom-cli. Update kd with the package manager that installed it "
+            "to avoid creating a second installation."
+        )
+    previous = match.group(1)
+    minimum = max(previous, package_version(), key=release_number)
 
-    # Re-resolve the package, including installations previously pinned to an old release.
+    # Let uv retain the tool's Python selection, extra requirements and version constraints.
     typer.echo(f"Checking for updates with uv (kingdom-cli>={minimum})...")
-    run_update_command("uv", "tool", "install", "--upgrade", f"kingdom-cli>={minimum}", timeout=120)
+    run_update_command("uv", "tool", "upgrade", f"kingdom-cli>={minimum}", timeout=120)
     current = cli_version(executable)
     if release_number(current) < release_number(minimum):
         raise RuntimeError(
             f"Expected at least {minimum}, but {executable} reports {current}. Check uv's index and version constraints."
         )
 
-    if previous == current:
-        change = f"{current} (unchanged)"
-    elif previous:
-        change = f"{previous} → {current}"
-    else:
-        change = f"installed {current}"
+    change = f"{current} (unchanged)" if previous == current else f"{previous} → {current}"
     styled_echo(f"CLI: {change}  ({executable})", fg=typer.colors.GREEN)
     if previous == current:
         cutoff = os.environ.get("UV_EXCLUDE_NEWER")
         if cutoff:
             typer.echo(f"uv selected no newer release with UV_EXCLUDE_NEWER={cutoff}.")
         else:
-            typer.echo("uv selected no newer release. A package cooldown or index policy can limit available versions.")
+            typer.echo("uv selected no newer release. Check version pins, package cooldowns and index policies.")
     active = shutil.which("kd")
     if not active or Path(active).resolve() != executable.resolve():
         typer.echo(

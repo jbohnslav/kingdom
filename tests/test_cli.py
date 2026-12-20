@@ -639,6 +639,21 @@ class TestUpdate:
         if not has_edits:
             assert "No differing or missing" in first.stdout
 
+    @pytest.mark.parametrize("tools", ["", "other-tool v1.0.0\n- kd"])
+    def test_update_without_uv_install_leaves_environment_alone(self, tmp_path: Path, tools: str) -> None:
+        with (
+            patch("kingdom.cli.upgrade.run_update_command", side_effect=[str(tmp_path), tools]) as run,
+            patch("kingdom.cli.install_skill") as skills,
+            patch("kingdom.cli.install_codex_plugin") as plugin,
+        ):
+            result = runner.invoke(app, ["update"])
+        assert result.exit_code == 1
+        assert "uv does not manage kingdom-cli" in result.stderr
+        assert "package manager that installed it" in result.stderr
+        assert [call.args for call in run.call_args_list] == [("uv", "tool", "dir", "--bin"), ("uv", "tool", "list")]
+        skills.assert_not_called()
+        plugin.assert_not_called()
+
     @pytest.mark.parametrize("previous", ["1.1.0", "2.0.0"])
     def test_verified_update_uses_new_bundle(self, tmp_path: Path, previous: str, monkeypatch) -> None:
         tool = tmp_path / "kd"
@@ -671,7 +686,8 @@ class TestUpdate:
         ):
             result = runner.invoke(app, ["update"])
         assert result.exit_code == 0, result.output
-        run.assert_any_call("uv", "tool", "install", "--upgrade", "kingdom-cli>=2.0.0", timeout=120)
+        # Reinstalling the tool discards --with and --python from uv's saved settings.
+        run.assert_any_call("uv", "tool", "upgrade", "kingdom-cli>=2.0.0", timeout=120)
         assert run.call_args_list[3].args == (str(tool), "--version")
         expected = "1.1.0 → 2.0.0" if previous == "1.1.0" else "2.0.0 (unchanged)"
         assert expected in result.stdout and "PATH selects" in result.stderr

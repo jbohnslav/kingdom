@@ -183,7 +183,7 @@ def status(
         typer.echo(render_overview(data))
 
 
-@app.command(help="Install the newest CLI available to uv and refresh managed skills and the Codex plugin.")
+@app.command(help="Upgrade the existing uv tool and refresh managed skills and the Codex plugin.")
 def update() -> None:
     """Only refresh integrations after verifying the new installation."""
     try:

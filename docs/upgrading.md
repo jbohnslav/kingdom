@@ -6,12 +6,22 @@ Start working with `kd tk start <id>`. No branch setup or migration is required.
 
 ## Updating the CLI and skills
 
-`kd update` asks uv for the newest compatible Kingdom release on your
-configured index. It replaces an exact Kingdom pin or a local tool install
-with an index requirement. The command checks the installed executable,
-reports its version and path, and lists changes to managed skill files.
+`kd update` upgrades an existing uv tool. If you installed Kingdom another
+way, use that package manager to upgrade it. Kingdom stops before creating
+a second installation or changing skills.
+
+uv selects the newest compatible release allowed by your index, cooldown
+and saved tool requirements. It keeps your Python selection, extra packages
+and version pins. The command checks the installed executable, reports its
+version and path, and lists changes to managed skill files.
 If another `kd` comes first on PATH, compare `uv tool list --show-paths`
 with `command -v kd`.
+
+An exact pin keeps Kingdom at that version. Inspect your settings with
+`uv tool list --show-version-specifiers --show-with --show-python`.
+To intentionally replace a pin or local source with an index release,
+run `uv tool install --upgrade kingdom-cli` and include any original
+`--python`, `--with` and other install options you want to keep.
 
 An unchanged version can mean a release is still in your organization's
 package cooldown. To ask uv why it can't select 2.0.0 without changing
