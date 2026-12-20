@@ -3,7 +3,7 @@ import os
 import subprocess
 import tomllib
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from click import unstyle
@@ -13,7 +13,8 @@ from typer.testing import CliRunner
 import kingdom.cli.display as display_mod
 from kingdom.cli import app
 from kingdom.cli.config import AgentRuntimeCheck
-from kingdom.cli.helpers import verbose_echo
+from kingdom.cli.helpers import verbose_echo, write_skill_bundle
+from kingdom.cli.upgrade import InstalledCLI
 from kingdom.state import ensure_base_layout
 
 runner = CliRunner()
@@ -620,7 +621,7 @@ class TestUpdate:
 
         issues = [DoctorIssue("worktree.ticket_only", "Missing ticket", "Back up the file")] if has_edits else []
         with (
-            patch("kingdom.cli.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "Updated", "")),
+            patch("kingdom.cli.upgrade_cli", return_value=InstalledCLI("2.0.0", Path.cwd())),
             patch("kingdom.cli.install_skill", return_value="refreshed"),
             patch("kingdom.cli.codex_plugin_install_detected", return_value=False),
             patch("kingdom.cli.worktree_ticket_issues", return_value=issues) as scan,
@@ -633,99 +634,134 @@ class TestUpdate:
         assert "kd doctor" not in again.stderr + status.stderr
         scan.assert_called_once()
 
-    def test_update_success(self) -> None:
-        """kd update upgrades CLI and refreshes skill files."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Updated kingdom-cli v0.1.0 -> v0.2.0"
-        mock_result.stderr = ""
+        assert "already checked" in again.stdout
+        assert "existing files stay in place" in first.stdout
+        if not has_edits:
+            assert "No differing or missing" in first.stdout
 
+    @pytest.mark.parametrize("tools", ["", "other-tool v1.0.0\n- kd"])
+    def test_update_without_uv_install_leaves_environment_alone(self, tmp_path: Path, tools: str) -> None:
         with (
-            patch("kingdom.cli.subprocess.run", return_value=mock_result),
-            patch("kingdom.cli.install_skill", return_value="refreshed") as mock_skill,
-            patch("pathlib.Path.is_symlink", return_value=False),
+            patch("kingdom.cli.upgrade.run_update_command", side_effect=[str(tmp_path), tools]) as run,
+            patch("kingdom.cli.install_skill") as skills,
+            patch("kingdom.cli.install_codex_plugin") as plugin,
         ):
             result = runner.invoke(app, ["update"])
-            assert result.exit_code == 0
-            assert "Updated kingdom-cli" in result.output
-            assert "Skill files refreshed" in result.output
-            mock_skill.assert_called_once()
+        assert result.exit_code == 1
+        assert "uv does not manage kingdom-cli" in result.stderr
+        assert "package manager that installed it" in result.stderr
+        assert [call.args for call in run.call_args_list] == [("uv", "tool", "dir", "--bin"), ("uv", "tool", "list")]
+        skills.assert_not_called()
+        plugin.assert_not_called()
 
-    def test_update_upgrade_failure(self) -> None:
-        """kd update reports failure when uv upgrade fails."""
-        mock_result = MagicMock()
-        mock_result.returncode = 1
-        mock_result.stdout = ""
-        mock_result.stderr = "error: package not found"
-
+    @pytest.mark.parametrize("previous", ["1.1.0", "2.0.0"])
+    def test_verified_update_uses_new_bundle(self, tmp_path: Path, previous: str, monkeypatch) -> None:
+        tool = tmp_path / "kd"
+        tool.touch()
+        package = tmp_path / "kingdom"
+        (package / "skill/references").mkdir(parents=True)
+        (package / "__init__.py").touch()
+        (package / "skill/SKILL.md").write_text("new skill")
+        (package / "skill/references/tickets.md").write_text("new reference")
+        home = tmp_path / "home"
+        monkeypatch.setenv("KD_SKILL_HOME", str(home))
+        if previous == "2.0.0":
+            monkeypatch.setenv("UV_EXCLUDE_NEWER", "7 days")
+        target = home / ".claude/skills/kingdom"
+        write_skill_bundle(target, {"SKILL.md": b"old", "references/peasants.md": b"retired"})
         with (
-            patch("kingdom.cli.subprocess.run", return_value=mock_result),
-            patch("kingdom.cli.install_skill", return_value="refreshed"),
-            patch("pathlib.Path.is_symlink", return_value=False),
+            patch("kingdom.cli.upgrade.package_version", return_value="2.0.0"),
+            patch("kingdom.cli.upgrade.shutil.which", return_value=str(tmp_path / "other/kd")),
+            patch("kingdom.cli.codex_plugin_install_detected", return_value=False),
+            patch(
+                "kingdom.cli.upgrade.run_update_command",
+                side_effect=[
+                    str(tmp_path),
+                    f"kingdom-cli v{previous}\n- kd",
+                    "",
+                    "kd 2.0.0",
+                    str(package / "__init__.py"),
+                ],
+            ) as run,
         ):
             result = runner.invoke(app, ["update"])
-            assert result.exit_code == 1
-            assert "error: package not found" in result.output
+        assert result.exit_code == 0, result.output
+        # Reinstalling the tool discards --with and --python from uv's saved settings.
+        run.assert_any_call("uv", "tool", "upgrade", "kingdom-cli>=2.0.0", timeout=120)
+        assert run.call_args_list[3].args == (str(tool), "--version")
+        expected = "1.1.0 → 2.0.0" if previous == "1.1.0" else "2.0.0 (unchanged)"
+        assert expected in result.stdout and "PATH selects" in result.stderr
+        if previous == "2.0.0":
+            assert "uv selected no newer release with UV_EXCLUDE_NEWER=7 days" in result.stdout
+        assert "updated SKILL.md" in result.stdout
+        assert "added references/tickets.md" in result.stdout
+        assert "removed references/peasants.md" in result.stdout
+        assert (target / "SKILL.md").read_text() == "new skill"
+        assert not (target / "references/peasants.md").exists()
 
-    def test_update_uv_not_found(self) -> None:
-        """kd update handles missing uv gracefully."""
+    def test_successful_uv_exit_with_old_cli_is_a_failure(self, tmp_path: Path) -> None:
+        (tmp_path / "kd").touch()
         with (
-            patch("kingdom.cli.subprocess.run", side_effect=FileNotFoundError),
-            patch("kingdom.cli.install_skill", return_value="refreshed"),
-            patch("pathlib.Path.is_symlink", return_value=False),
+            patch("kingdom.cli.upgrade.package_version", return_value="2.0.0"),
+            patch(
+                "kingdom.cli.upgrade.run_update_command",
+                side_effect=[str(tmp_path), "kingdom-cli v1.1.0\n- kd", "Nothing to upgrade", "kd 1.1.0"],
+            ),
+            patch("kingdom.cli.install_skill") as install,
         ):
             result = runner.invoke(app, ["update"])
-            assert result.exit_code == 1
-            assert "uv not found" in result.output
+        assert result.exit_code == 1
+        assert "Expected at least 2.0.0" in result.stderr and "reports 1.1.0" in result.stderr
+        install.assert_not_called()
 
-    def test_update_refreshes_skills_through_installer(self) -> None:
-        """kd update delegates symlink and multi-agent handling to install_skill."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Nothing to upgrade"
-        mock_result.stderr = ""
-
+    @pytest.mark.parametrize(
+        ("failure", "message"),
+        [
+            (FileNotFoundError(), "uv not found"),
+            (subprocess.TimeoutExpired("uv", 15), "timed out"),
+            (subprocess.CompletedProcess([], 1, "", "error: package not found"), "package not found"),
+        ],
+    )
+    def test_update_failure(self, failure, message: str) -> None:
         with (
-            patch("kingdom.cli.subprocess.run", return_value=mock_result),
-            patch("kingdom.cli.install_skill", return_value="refreshed") as mock_skill,
+            patch("kingdom.cli.upgrade.subprocess.run", side_effect=[failure]),
+            patch("kingdom.cli.install_skill") as install,
         ):
             result = runner.invoke(app, ["update"])
-            assert result.exit_code == 0
-            assert "Skill files refreshed" in result.output
-            mock_skill.assert_called_once()
+        assert result.exit_code == 1
+        assert message in result.stderr
+        install.assert_not_called()
 
-    def test_update_reports_skipped_when_all_skill_targets_are_dev_symlinks(self) -> None:
-        """kd update reports a skipped skill refresh when install_skill skips every target."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Nothing to upgrade"
-        mock_result.stderr = ""
-
+    def test_failed_resolution_preserves_uv_diagnostic(self, tmp_path: Path) -> None:
         with (
-            patch("kingdom.cli.subprocess.run", return_value=mock_result),
-            patch("kingdom.cli.install_skill", return_value="skipped"),
+            patch(
+                "kingdom.cli.upgrade.subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, str(tmp_path), ""),
+                    subprocess.CompletedProcess([], 0, "kingdom-cli v2.0.0", ""),
+                    subprocess.CompletedProcess([], 1, "", "No solution found: filtered by exclude-newer"),
+                ],
+            ),
+            patch("kingdom.cli.install_skill") as install,
         ):
             result = runner.invoke(app, ["update"])
-            assert result.exit_code == 0
-            assert "Skipped (dev symlink)" in result.output
-            assert "Skills: skipped" in result.output
+        assert result.exit_code == 1 and "filtered by exclude-newer" in result.stderr
+        install.assert_not_called()
 
-    def test_update_skill_refresh_failure(self) -> None:
-        """kd update reports failure when install_skill() fails."""
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Nothing to upgrade"
-        mock_result.stderr = ""
-
+    def test_skill_conflict_keeps_local_copy(self, tmp_path: Path, monkeypatch) -> None:
+        monkeypatch.setenv("KD_SKILL_HOME", str(tmp_path))
+        target = tmp_path / ".claude/skills/kingdom"
+        write_skill_bundle(target, {"SKILL.md": b"original"})
+        (target / "SKILL.md").write_text("customized")
         with (
-            patch("kingdom.cli.subprocess.run", return_value=mock_result),
-            patch("kingdom.cli.install_skill", return_value="failed"),
-            patch("pathlib.Path.is_symlink", return_value=False),
+            patch(
+                "kingdom.cli.upgrade_cli", return_value=InstalledCLI("2.0.0", Path(__file__).parents[1] / "src/kingdom")
+            ),
+            patch("kingdom.cli.codex_plugin_install_detected", return_value=False),
         ):
             result = runner.invoke(app, ["update"])
-            assert result.exit_code == 1
-            assert "Skill refresh failed" in result.output
-            assert "failed" in result.output
+        assert result.exit_code == 1 and "local changes preserved in SKILL.md" in result.stdout
+        assert (target / "SKILL.md").read_text() == "customized"
 
     def test_update_appears_in_help(self) -> None:
         """kd update is visible in --help output."""

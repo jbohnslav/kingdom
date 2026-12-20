@@ -4,6 +4,41 @@ Run `kd update` for an installed tool. Use `kd status` to find active work,
 `kd tk ls` for selected tickets and `kd tk ls --all` for the full inventory.
 Start working with `kd tk start <id>`. No branch setup or migration is required.
 
+## Updating the CLI and skills
+
+`kd update` upgrades an existing uv tool. If you installed Kingdom another
+way, use that package manager to upgrade it. Kingdom stops before creating
+a second installation or changing skills.
+
+uv selects the newest compatible release allowed by your index, cooldown
+and saved tool requirements. It keeps your Python selection, extra packages
+and version pins. The command checks the installed executable, reports its
+version and path, and lists changes to managed skill files.
+If another `kd` comes first on PATH, compare `uv tool list --show-paths`
+with `command -v kd`.
+
+An exact pin keeps Kingdom at that version. Inspect your settings with
+`uv tool list --show-version-specifiers --show-with --show-python`.
+To intentionally replace a pin or local source with an index release,
+run `uv tool install --upgrade kingdom-cli` and include any original
+`--python`, `--with` and other install options you want to keep.
+
+An unchanged version can mean a release is still in your organization's
+package cooldown. To ask uv why it can't select 2.0.0 without changing
+the installation, run
+
+```bash
+uv pip install --dry-run --refresh --python "$(uv tool dir)/kingdom-cli/bin/python" 'kingdom-cli==2.0.0'
+```
+
+If Kingdom 1.1.0 fails to start with a `click_type` error, reinstall with
+a compatible Typer version. This keeps Kingdom eligible for later releases.
+
+```bash
+uv tool install --reinstall --with 'typer>=0.21.1,<0.22' kingdom-cli
+kd --version
+```
+
 ## Where your files are
 
 Kingdom reads existing branch, backlog and archive tickets in the main

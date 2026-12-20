@@ -232,12 +232,16 @@ def install_skill_target(target: Path, files: dict[str, bytes]) -> tuple[SkillTa
             return "manual", f"unmanaged files differ: {', '.join(conflicts)}"
         existed = target.exists()
         already_current = existed and target_matches_bundle(target, files)
+        added = sorted(name for name in files if not (target / name).exists())
         write_skill_bundle(target, files)
-        return ("adopted", "existing files matched") if already_current else ("installed", "new managed install")
+        if already_current:
+            return "adopted", "existing files matched"
+        return "installed", "\n".join(f"added {name}" for name in added)
 
     retained_hashes = {name: digest for name, digest in manifest_hashes.items() if name in files}
-    if not target_matches_hashes(target, retained_hashes):
-        return "manual", "managed files were modified locally"
+    modified = [name for name, digest in retained_hashes.items() if not file_matches_hash(target / name, digest)]
+    if modified:
+        return "manual", f"local changes preserved in {', '.join(modified)}"
 
     untracked_conflicts = [
         name
@@ -251,19 +255,25 @@ def install_skill_target(target: Path, files: dict[str, bytes]) -> tuple[SkillTa
     if target_matches_bundle(target, files) and manifest_hashes == next_hashes:
         return "skipped", "already current"
 
-    retired_files = [
-        target / name
-        for name, expected in manifest_hashes.items()
-        if name not in files and file_matches_hash(target / name, expected)
-    ]
-    for retired_file in retired_files:
-        retired_file.unlink()
+    changes = []
+    for name, digest in sorted(next_hashes.items()):
+        if not (target / name).exists():
+            changes.append(f"added {name}")
+        elif not file_matches_hash(target / name, digest):
+            changes.append(f"updated {name}")
+    for name in sorted(manifest_hashes.keys() - files.keys()):
+        retired = target / name
+        if file_matches_hash(retired, manifest_hashes[name]):
+            retired.unlink()
+            changes.append(f"removed {name}")
+        elif retired.exists():
+            changes.append(f"kept locally edited {name}")
 
     write_skill_bundle(target, files)
-    return "updated", "managed files refreshed"
+    return "updated", "\n".join(changes) or "manifest refreshed"
 
 
-def install_skill(*, missing_only: bool = False) -> SkillInstallStatus:
+def install_skill(*, missing_only: bool = False, bundle: Path | None = None) -> SkillInstallStatus:
     """Install the bundled kingdom skill to supported local agent skill dirs.
 
     Copies SKILL.md and reference files from the package into Claude, and into
@@ -278,7 +288,7 @@ def install_skill(*, missing_only: bool = False) -> SkillInstallStatus:
 
     try:
         targets = skill_targets(skill_home())
-        skill_pkg = files("kingdom.skill")
+        skill_pkg = bundle or files("kingdom.skill")
         bundled_files = bundled_skill_files(skill_pkg)
         refreshed_targets = 0
         failed_targets = 0
@@ -291,6 +301,12 @@ def install_skill(*, missing_only: bool = False) -> SkillInstallStatus:
                 continue
             try:
                 status, note = install_skill_target(target.path, bundled_files)
+                if (
+                    status != "manual"
+                    and not target.path.is_symlink()
+                    and not target_matches_bundle(target.path, bundled_files)
+                ):
+                    status, note = "manual", "skill verification failed after installation"
             except OSError as exc:
                 status, note = "manual", str(exc)
             if status in {"installed", "updated", "adopted"}:
@@ -304,7 +320,16 @@ def install_skill(*, missing_only: bool = False) -> SkillInstallStatus:
                 label = "updated"
             else:
                 label = "skipped"
-            typer.echo(f"  {target.host}: {label} — {target.path} ({note})")
+            if missing_only and status == "installed":
+                note = "new managed install"
+            if status == "skipped" and note == "already current":
+                typer.echo(f"  {target.host}: already current — {target.path}")
+            elif status == "skipped" or missing_only:
+                typer.echo(f"  {target.host}: {label} — {target.path} ({note})")
+            else:
+                typer.echo(f"  {target.host}: {label} — {target.path}")
+                for line in note.splitlines():
+                    typer.echo(f"    {line}")
     except (OSError, RuntimeError) as exc:
         typer.echo(f"Warning: could not install skill ({exc})")
         return "failed"

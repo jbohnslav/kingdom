@@ -69,10 +69,10 @@ def package_version() -> str:
         return str(manifest["version"])
 
 
-def plugin_payloads() -> dict[str, bytes]:
+def plugin_payloads(package: Path | None = None, version: str | None = None) -> dict[str, bytes]:
     """Build the managed plugin files, including a deterministic Codex cachebuster."""
-    plugin_package = files("kingdom.codex_plugin")
-    skill_package = files("kingdom.skill")
+    plugin_package = package / "codex_plugin" if package else files("kingdom.codex_plugin")
+    skill_package = package / "skill" if package else files("kingdom.skill")
     hooks = (plugin_package / "hooks" / "hooks.json").read_bytes()
     base_manifest = json.loads((plugin_package / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
 
@@ -90,7 +90,7 @@ def plugin_payloads() -> dict[str, bytes]:
         digest.update(relative_path.encode())
         digest.update(b"\0")
         digest.update(content)
-    base_manifest["version"] = f"{package_version().split('+', 1)[0]}+codex.{digest.hexdigest()[:12]}"
+    base_manifest["version"] = f"{(version or package_version()).split('+', 1)[0]}+codex.{digest.hexdigest()[:12]}"
     payloads[".codex-plugin/plugin.json"] = (json.dumps(base_manifest, indent=2) + "\n").encode()
     return payloads
 
@@ -168,7 +168,9 @@ def codex_plugin_marketplace_name(home: Path | None = None) -> str | None:
     return None
 
 
-def install_codex_plugin(home: Path | None = None) -> CodexPluginInstallResult:
+def install_codex_plugin(
+    home: Path | None = None, *, package: Path | None = None, version: str | None = None
+) -> CodexPluginInstallResult:
     """Install or refresh Kingdom in Codex's default personal marketplace."""
     resolved_home = home or Path.home()
     plugin_root = resolved_home / "plugins" / PLUGIN_NAME
@@ -176,7 +178,7 @@ def install_codex_plugin(home: Path | None = None) -> CodexPluginInstallResult:
     plugin_existed = plugin_root.exists()
 
     changed_files = []
-    for relative_path, content in plugin_payloads().items():
+    for relative_path, content in plugin_payloads(package, version).items():
         if write_if_changed(plugin_root / relative_path, content):
             changed_files.append(relative_path)
 
