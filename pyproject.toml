@@ -21,7 +21,7 @@ dependencies = [
     "click>=8.3.1",
     "rich>=14.3.1",
     "textual>=7.5.0",
-    "typer>=0.21.1,<0.22",
+    "typer>=0.21.1,<0.30",
 ]
 
 [project.urls]
